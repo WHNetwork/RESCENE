@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import wandb
 from torch.utils.data import DataLoader, Dataset, Sampler
 from tqdm import tqdm
 
@@ -28,7 +29,7 @@ from modeling.v3_langevin_ebm import RESCENELangevinEBM  # noqa: E402
 DYNAMICS_FIELDS = ("threshold", "voter", "sis", "ising")
 MAX_NUM_NODES = 50
 
-EPOCHS = 60
+EPOCHS = 50
 BATCH_SIZE = 4
 NUM_WORKERS = 0
 LEARNING_RATE = 1.0e-3
@@ -1057,10 +1058,22 @@ def main() -> None:
         "device": str(device),
     }
     _write_json(output_dir / "config.json", configuration)
+    wandb.init(
+        project="RESCENE",
+        job_type="training",
+        config=configuration,
+    )
+    wandb.run.name = (
+        f"train_v3_{args.train_root.resolve().name}_seed{SEED}"
+    )
+    wandb.define_metric("epoch")
+    wandb.define_metric("train/*", step_metric="epoch")
+    wandb.define_metric("validation/*", step_metric="epoch")
 
     history: list[dict[str, float | int]] = []
     best_accuracy = -math.inf
     best_gap = -math.inf
+    best_epoch = 0
     persistent_negative_buffer: dict[int, torch.Tensor] = {}
     restart_generator = torch.Generator(device="cpu")
     restart_generator.manual_seed(SEED + 20_000)
@@ -1089,6 +1102,19 @@ def main() -> None:
         }
         history.append(history_row)
         _write_history(output_dir / "history.csv", history)
+        wandb_payload = {"epoch": int(history_row["epoch"])}
+        for field in HISTORY_FIELDS:
+            if field == "epoch":
+                continue
+            value = history_row[field]
+            if field.startswith("train_"):
+                wandb_key = f"train/{field[len('train_') :]}"
+            elif field.startswith("validation_"):
+                wandb_key = f"validation/{field[len('validation_') :]}"
+            else:
+                raise ValueError(f"Unexpected history field: {field}")
+            wandb_payload[wandb_key] = float(value)
+        wandb.log(wandb_payload)
 
         checkpoint = {
             "model_state_dict": model.state_dict(),
@@ -1113,7 +1139,15 @@ def main() -> None:
         if is_best:
             best_accuracy = validation_accuracy
             best_gap = validation_gap
+            best_epoch = epoch
             torch.save(checkpoint, output_dir / "best.pt")
+            wandb.run.summary["best_epoch"] = int(best_epoch)
+            wandb.run.summary[
+                "best_validation_pairwise_accuracy"
+            ] = float(best_accuracy)
+            wandb.run.summary[
+                "best_validation_energy_gap_per_node"
+            ] = float(best_gap)
 
         print(
             f"Epoch {epoch:03d}/{EPOCHS:03d} | "
@@ -1128,6 +1162,27 @@ def main() -> None:
             f"gap/N={validation_gap:.6f} | "
             f"rank={validation_accuracy:.4f}"
         )
+
+    wandb.run.summary["final_epoch"] = int(history_row["epoch"])
+    wandb.run.summary["final_train_loss"] = float(
+        history_row["train_loss"]
+    )
+    wandb.run.summary["final_train_pairwise_accuracy"] = float(
+        history_row["train_pairwise_accuracy"]
+    )
+    wandb.run.summary["final_train_energy_gap_per_node"] = float(
+        history_row["train_energy_gap_per_node"]
+    )
+    wandb.run.summary["final_validation_pairwise_accuracy"] = float(
+        history_row["validation_pairwise_accuracy"]
+    )
+    wandb.run.summary["final_validation_energy_gap_per_node"] = float(
+        history_row["validation_energy_gap_per_node"]
+    )
+    wandb.save(str(output_dir / "config.json"))
+    wandb.save(str(output_dir / "history.csv"))
+    wandb.save(str(output_dir / "best.pt"))
+    wandb.finish()
 
 
 if __name__ == "__main__":
