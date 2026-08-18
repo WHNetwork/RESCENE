@@ -1,9 +1,12 @@
+import argparse
 import json
+import math
 from collections import Counter
 from pathlib import Path
 
 import networkx as nx
 import numpy as np
+from tqdm import tqdm
 
 from data_generation.ising import simulate_ising
 from data_generation.sis import simulate_sis
@@ -14,6 +17,8 @@ from data_generation.voter import simulate_voter
 DATA_GENERATION_ROOT = Path(__file__).resolve().parent
 LEGACY_V2_ROOT = DATA_GENERATION_ROOT / "data" / "v2"
 V2_ROOT = DATA_GENERATION_ROOT / "data" / "v2_expanded_5k"
+OBS1000_EVAL_ROOT = DATA_GENERATION_ROOT / "data" / "v2_obs1000"
+OBS1000_TRAIN_ROOT = DATA_GENERATION_ROOT / "data" / "v2_expanded_5k_obs1000"
 GRAPH_BANK_DIR = V2_ROOT / "graph_bank" / "expanded_train"
 MANIFEST_DIR = V2_ROOT / "manifests"
 SUMMARY_PATH = V2_ROOT / "dataset_summary.json"
@@ -32,22 +37,61 @@ TRAIN_NODE_SIZES = (10, 15, 20, 30, 50)
 TRAIN_GRAPHS_PER_CELL = 75
 
 NUM_STEPS = 10
+MAX_SUPPORT_OBSERVATION_BUDGET = 1000
+MAX_QUERY_OBSERVATION_BUDGET = 1000
+if NUM_STEPS != 10:
+    raise ValueError("NUM_STEPS must remain equal to 10")
+if MAX_SUPPORT_OBSERVATION_BUDGET % NUM_STEPS != 0:
+    raise ValueError("MAX_SUPPORT_OBSERVATION_BUDGET must be divisible by NUM_STEPS")
+if MAX_QUERY_OBSERVATION_BUDGET % NUM_STEPS != 0:
+    raise ValueError("MAX_QUERY_OBSERVATION_BUDGET must be divisible by NUM_STEPS")
+MAX_SUPPORT_ROLLOUTS = MAX_SUPPORT_OBSERVATION_BUDGET // NUM_STEPS
+MAX_QUERY_ROLLOUTS = MAX_QUERY_OBSERVATION_BUDGET // NUM_STEPS
 
 NUM_THRESHOLD_CONDITIONS = 3
-THRESHOLD_ROLLOUTS_PER_CONDITION = 8
+THRESHOLD_SUPPORT_ROLLOUTS_PER_CONDITION = math.ceil(
+    MAX_SUPPORT_ROLLOUTS / NUM_THRESHOLD_CONDITIONS
+)
+THRESHOLD_QUERY_ROLLOUTS_PER_CONDITION = math.ceil(
+    MAX_QUERY_ROLLOUTS / NUM_THRESHOLD_CONDITIONS
+)
+THRESHOLD_ROLLOUTS_PER_CONDITION = (
+    THRESHOLD_SUPPORT_ROLLOUTS_PER_CONDITION
+    + THRESHOLD_QUERY_ROLLOUTS_PER_CONDITION
+)
 THRESHOLD_MIN = 0.3
 THRESHOLD_MAX = 0.7
 
-VOTER_ROLLOUTS = 24
+VOTER_SUPPORT_ROLLOUTS = MAX_SUPPORT_ROLLOUTS
+VOTER_QUERY_ROLLOUTS = MAX_QUERY_ROLLOUTS
+VOTER_ROLLOUTS = VOTER_SUPPORT_ROLLOUTS + VOTER_QUERY_ROLLOUTS
 
 SIS_RECOVERY_PROBABILITY = 0.5
 SIS_NUM_CONDITIONS = 6
-SIS_ROLLOUTS_PER_CONDITION = 4
+SIS_SUPPORT_ROLLOUTS_PER_CONDITION = math.ceil(
+    MAX_SUPPORT_ROLLOUTS / SIS_NUM_CONDITIONS
+)
+SIS_QUERY_ROLLOUTS_PER_CONDITION = math.ceil(
+    MAX_QUERY_ROLLOUTS / SIS_NUM_CONDITIONS
+)
+SIS_ROLLOUTS_PER_CONDITION = (
+    SIS_SUPPORT_ROLLOUTS_PER_CONDITION
+    + SIS_QUERY_ROLLOUTS_PER_CONDITION
+)
 SIS_NORMALIZED_RHOS = (0.8, 1.0, 1.3)
 SIS_INDEPENDENT_BETAS = (0.05, 0.15, 0.30)
 
 ISING_NUM_CONDITIONS = 6
-ISING_ROLLOUTS_PER_CONDITION = 4
+ISING_SUPPORT_ROLLOUTS_PER_CONDITION = math.ceil(
+    MAX_SUPPORT_ROLLOUTS / ISING_NUM_CONDITIONS
+)
+ISING_QUERY_ROLLOUTS_PER_CONDITION = math.ceil(
+    MAX_QUERY_ROLLOUTS / ISING_NUM_CONDITIONS
+)
+ISING_ROLLOUTS_PER_CONDITION = (
+    ISING_SUPPORT_ROLLOUTS_PER_CONDITION
+    + ISING_QUERY_ROLLOUTS_PER_CONDITION
+)
 ISING_INTERACTION_SCALE_MIN = 0.5
 ISING_INTERACTION_SCALE_MAX = 2.0
 ISING_INDEPENDENT_COUPLING_MIN = 0.02
@@ -59,6 +103,36 @@ ISING_EXTERNAL_FIELD_MAX = 0.5
 
 EXPECTED_TRAIN_CELL_COUNT = 69
 EXPECTED_TRAIN_GRAPH_FILES = 5175
+
+
+def _observation_metadata() -> dict[str, int]:
+    return {
+        "num_steps_per_rollout": NUM_STEPS,
+        "max_support_observation_budget": MAX_SUPPORT_OBSERVATION_BUDGET,
+        "max_query_observation_budget": MAX_QUERY_OBSERVATION_BUDGET,
+        "voter_support_rollouts": VOTER_SUPPORT_ROLLOUTS,
+        "voter_query_rollouts": VOTER_QUERY_ROLLOUTS,
+        "threshold_support_rollouts_total": (
+            NUM_THRESHOLD_CONDITIONS
+            * THRESHOLD_SUPPORT_ROLLOUTS_PER_CONDITION
+        ),
+        "threshold_query_rollouts_total": (
+            NUM_THRESHOLD_CONDITIONS
+            * THRESHOLD_QUERY_ROLLOUTS_PER_CONDITION
+        ),
+        "sis_support_rollouts_total": (
+            SIS_NUM_CONDITIONS * SIS_SUPPORT_ROLLOUTS_PER_CONDITION
+        ),
+        "sis_query_rollouts_total": (
+            SIS_NUM_CONDITIONS * SIS_QUERY_ROLLOUTS_PER_CONDITION
+        ),
+        "ising_support_rollouts_total": (
+            ISING_NUM_CONDITIONS * ISING_SUPPORT_ROLLOUTS_PER_CONDITION
+        ),
+        "ising_query_rollouts_total": (
+            ISING_NUM_CONDITIONS * ISING_QUERY_ROLLOUTS_PER_CONDITION
+        ),
+    }
 
 
 def _mean_degrees_for_size(num_nodes: int) -> tuple[int, ...]:
@@ -432,13 +506,29 @@ def _generate_dynamics_data(
         "threshold_values": threshold_values,
         "threshold_states": threshold_states,
         "threshold_initial_state_seeds": threshold_initial_state_seeds,
-        "threshold_support_indices": np.arange(0, 4, dtype=np.int64),
-        "threshold_query_indices": np.arange(4, 8, dtype=np.int64),
+        "threshold_support_indices": np.arange(
+            0,
+            THRESHOLD_SUPPORT_ROLLOUTS_PER_CONDITION,
+            dtype=np.int64,
+        ),
+        "threshold_query_indices": np.arange(
+            THRESHOLD_SUPPORT_ROLLOUTS_PER_CONDITION,
+            THRESHOLD_ROLLOUTS_PER_CONDITION,
+            dtype=np.int64,
+        ),
         "voter_states": voter_states,
         "voter_initial_state_seeds": voter_initial_state_seeds,
         "voter_dynamics_seeds": voter_dynamics_seeds,
-        "voter_support_indices": np.arange(0, 12, dtype=np.int64),
-        "voter_query_indices": np.arange(12, 24, dtype=np.int64),
+        "voter_support_indices": np.arange(
+            0,
+            VOTER_SUPPORT_ROLLOUTS,
+            dtype=np.int64,
+        ),
+        "voter_query_indices": np.arange(
+            VOTER_SUPPORT_ROLLOUTS,
+            VOTER_ROLLOUTS,
+            dtype=np.int64,
+        ),
         "sis_parameter_seed": np.int64(sis_parameter_seed),
         "sis_parameter_protocol": sis_parameter_protocol,
         "sis_rhos": sis_rhos,
@@ -448,8 +538,16 @@ def _generate_dynamics_data(
         "sis_states": sis_states,
         "sis_initial_state_seeds": sis_initial_state_seeds,
         "sis_dynamics_seeds": sis_dynamics_seeds,
-        "sis_support_indices": np.arange(0, 2, dtype=np.int64),
-        "sis_query_indices": np.arange(2, 4, dtype=np.int64),
+        "sis_support_indices": np.arange(
+            0,
+            SIS_SUPPORT_ROLLOUTS_PER_CONDITION,
+            dtype=np.int64,
+        ),
+        "sis_query_indices": np.arange(
+            SIS_SUPPORT_ROLLOUTS_PER_CONDITION,
+            SIS_ROLLOUTS_PER_CONDITION,
+            dtype=np.int64,
+        ),
         "ising_parameter_seed": np.int64(ising_parameter_seed),
         "ising_parameter_protocol": ising_parameter_protocol,
         "ising_interaction_scales": ising_interaction_scales,
@@ -459,8 +557,16 @@ def _generate_dynamics_data(
         "ising_states": ising_states,
         "ising_initial_state_seeds": ising_initial_state_seeds,
         "ising_dynamics_seeds": ising_dynamics_seeds,
-        "ising_support_indices": np.arange(0, 2, dtype=np.int64),
-        "ising_query_indices": np.arange(2, 4, dtype=np.int64),
+        "ising_support_indices": np.arange(
+            0,
+            ISING_SUPPORT_ROLLOUTS_PER_CONDITION,
+            dtype=np.int64,
+        ),
+        "ising_query_indices": np.arange(
+            ISING_SUPPORT_ROLLOUTS_PER_CONDITION,
+            ISING_ROLLOUTS_PER_CONDITION,
+            dtype=np.int64,
+        ),
     }
 
 
@@ -481,6 +587,36 @@ def _final_graph_statistics(adjacency: np.ndarray) -> dict:
         "degree_variance": float(np.var(degrees)),
         "maximum_degree": int(np.max(degrees)),
     }
+
+
+def _validate_reference_graph_data(data) -> None:
+    if "adjacency" not in data or "num_nodes" not in data:
+        raise KeyError("reference graph must contain adjacency and num_nodes")
+
+    num_nodes_value = np.asarray(data["num_nodes"])
+    if num_nodes_value.dtype != np.int64 or num_nodes_value.ndim != 0:
+        raise ValueError("num_nodes must be a scalar int64")
+    num_nodes = int(num_nodes_value)
+    if num_nodes < 2:
+        raise ValueError("num_nodes must be at least 2")
+
+    adjacency = np.asarray(data["adjacency"])
+    if adjacency.dtype != np.uint8:
+        raise ValueError("adjacency must have dtype uint8")
+    if adjacency.shape != (num_nodes, num_nodes):
+        raise ValueError("adjacency shape is inconsistent with num_nodes")
+    if not np.all((adjacency == 0) | (adjacency == 1)):
+        raise ValueError("adjacency must be binary")
+    if not np.array_equal(adjacency, adjacency.T):
+        raise ValueError("adjacency must be symmetric")
+    if np.any(np.diag(adjacency) != 0):
+        raise ValueError("adjacency diagonal must be zero")
+
+    graph = nx.from_numpy_array(adjacency)
+    if not nx.is_connected(graph):
+        raise ValueError("reference adjacency must be connected")
+    if len(list(nx.isolates(graph))) != 0:
+        raise ValueError("reference adjacency must not contain isolated nodes")
 
 
 def _validate_graph_data(data) -> None:
@@ -634,22 +770,59 @@ def _validate_graph_data(data) -> None:
     if not np.array_equal(np.sort(permutation), np.arange(num_nodes)):
         raise ValueError("node_permutation must be a permutation of 0..N-1")
 
+    num_steps_value = np.asarray(data["num_steps"])
+    if num_steps_value.dtype != np.int64 or num_steps_value.ndim != 0:
+        raise ValueError("num_steps must be a scalar int64")
+    if int(num_steps_value) != 10 or int(num_steps_value) != NUM_STEPS:
+        raise ValueError("num_steps must remain equal to 10")
+
     support_query_specs = (
-        ("threshold_support_indices", "threshold_query_indices", 8),
-        ("voter_support_indices", "voter_query_indices", 24),
-        ("sis_support_indices", "sis_query_indices", 4),
-        ("ising_support_indices", "ising_query_indices", 4),
+        (
+            "threshold_support_indices",
+            "threshold_query_indices",
+            THRESHOLD_ROLLOUTS_PER_CONDITION,
+            NUM_THRESHOLD_CONDITIONS,
+        ),
+        (
+            "voter_support_indices",
+            "voter_query_indices",
+            VOTER_ROLLOUTS,
+            1,
+        ),
+        (
+            "sis_support_indices",
+            "sis_query_indices",
+            SIS_ROLLOUTS_PER_CONDITION,
+            SIS_NUM_CONDITIONS,
+        ),
+        (
+            "ising_support_indices",
+            "ising_query_indices",
+            ISING_ROLLOUTS_PER_CONDITION,
+            ISING_NUM_CONDITIONS,
+        ),
     )
-    for support_key, query_key, rollout_count in support_query_specs:
+    for (
+        support_key,
+        query_key,
+        rollouts_per_condition,
+        condition_count,
+    ) in support_query_specs:
         support = np.asarray(data[support_key])
         query = np.asarray(data[query_key])
         if support.dtype != np.int64 or query.dtype != np.int64:
             raise ValueError(f"{support_key} and {query_key} must be int64")
+        if support.ndim != 1 or query.ndim != 1:
+            raise ValueError(f"{support_key} and {query_key} must be one-dimensional")
         if np.intersect1d(support, query).size != 0:
             raise ValueError(f"{support_key} and {query_key} must be disjoint")
         combined = np.sort(np.concatenate((support, query)))
-        if not np.array_equal(combined, np.arange(rollout_count)):
+        if not np.array_equal(combined, np.arange(rollouts_per_condition)):
             raise ValueError(f"{support_key} and {query_key} do not cover all rollouts")
+        if support.size * condition_count < MAX_SUPPORT_ROLLOUTS:
+            raise ValueError(f"{support_key} does not provide enough support rollouts")
+        if query.size * condition_count < MAX_QUERY_ROLLOUTS:
+            raise ValueError(f"{query_key} does not provide enough query rollouts")
 
     expected_state_shapes = {
         "threshold_states": (
@@ -703,12 +876,37 @@ def _validate_graph_data(data) -> None:
         if values.dtype != np.int64 or np.any(values < 0):
             raise ValueError(f"{seed_key} must be non-negative int64")
 
+    expected_seed_shapes = {
+        "threshold_initial_state_seeds": (
+            NUM_THRESHOLD_CONDITIONS,
+            THRESHOLD_ROLLOUTS_PER_CONDITION,
+        ),
+        "voter_initial_state_seeds": (VOTER_ROLLOUTS,),
+        "voter_dynamics_seeds": (VOTER_ROLLOUTS,),
+        "sis_initial_state_seeds": (
+            SIS_NUM_CONDITIONS,
+            SIS_ROLLOUTS_PER_CONDITION,
+        ),
+        "sis_dynamics_seeds": (
+            SIS_NUM_CONDITIONS,
+            SIS_ROLLOUTS_PER_CONDITION,
+        ),
+        "ising_initial_state_seeds": (
+            ISING_NUM_CONDITIONS,
+            ISING_ROLLOUTS_PER_CONDITION,
+        ),
+        "ising_dynamics_seeds": (
+            ISING_NUM_CONDITIONS,
+            ISING_ROLLOUTS_PER_CONDITION,
+        ),
+    }
+    for seed_key, expected_shape in expected_seed_shapes.items():
+        if np.asarray(data[seed_key]).shape != expected_shape:
+            raise ValueError(f"{seed_key} must have shape={expected_shape}")
+
     generation_attempt = np.asarray(data["graph_generation_attempt"])
     if generation_attempt.dtype != np.int64 or int(generation_attempt) < 1:
         raise ValueError("graph_generation_attempt must be a positive int64")
-    if int(data["num_steps"]) != NUM_STEPS:
-        raise ValueError(f"num_steps must equal {NUM_STEPS}")
-
     for value in data.values() if isinstance(data, dict) else (data[key] for key in data.files):
         if np.asarray(value).dtype == object:
             raise ValueError("Object arrays are not allowed in v2 npz files")
@@ -749,6 +947,87 @@ def _write_json(filepath: Path, payload: dict) -> None:
         json.dump(payload, stream, indent=2, sort_keys=True)
 
 
+def regenerate_dynamics(source_root: Path, output_root: Path) -> None:
+    source_root = Path(source_root).resolve()
+    output_root = Path(output_root).resolve()
+    if not source_root.is_dir():
+        raise FileNotFoundError(f"Source root does not exist: {source_root}")
+    if output_root.exists():
+        raise FileExistsError(f"Output root already exists: {output_root}")
+    if output_root == source_root or source_root in output_root.parents:
+        raise ValueError("output_root must be separate from source_root")
+
+    manifest_relative_path = Path("manifests") / "iid_all_families.json"
+    source_manifest_path = source_root / manifest_relative_path
+    with source_manifest_path.open("r", encoding="utf-8") as stream:
+        manifest = json.load(stream)
+    if not isinstance(manifest, dict):
+        raise TypeError("manifest must be a JSON object")
+
+    relative_paths = []
+    seen_paths = set()
+    for split, split_paths in manifest.items():
+        if not isinstance(split, str) or not isinstance(split_paths, list):
+            raise TypeError("manifest splits must map string names to path lists")
+        for relative_path in split_paths:
+            if not isinstance(relative_path, str):
+                raise TypeError("manifest graph paths must be strings")
+            path_value = Path(relative_path)
+            if path_value.is_absolute() or ".." in path_value.parts:
+                raise ValueError(
+                    f"manifest graph path must stay within its root: {relative_path}"
+                )
+            if relative_path not in seen_paths:
+                seen_paths.add(relative_path)
+                relative_paths.append(relative_path)
+
+    for relative_path in tqdm(
+        relative_paths,
+        desc="Regenerating dynamics",
+        total=len(relative_paths),
+        ncols=120,
+        dynamic_ncols=False,
+        ascii=True,
+    ):
+        source_path = source_root / relative_path
+        with np.load(source_path, allow_pickle=False) as loaded:
+            graph_data = {
+                key: np.asarray(loaded[key]).copy()
+                for key in loaded.files
+            }
+        adjacency = np.asarray(graph_data["adjacency"])
+        dynamics_master_seed_value = np.asarray(
+            graph_data["dynamics_master_seed"]
+        )
+        if (
+            dynamics_master_seed_value.dtype != np.int64
+            or dynamics_master_seed_value.ndim != 0
+            or int(dynamics_master_seed_value) < 0
+        ):
+            raise ValueError(
+                f"Invalid dynamics_master_seed in source graph: {relative_path}"
+            )
+
+        graph_data["num_steps"] = np.int64(NUM_STEPS)
+        graph_data.update(
+            _generate_dynamics_data(
+                adjacency,
+                int(dynamics_master_seed_value),
+            )
+        )
+        _save_npz(output_root / relative_path, graph_data)
+
+    _write_json(output_root / manifest_relative_path, manifest)
+    source_summary_path = source_root / "dataset_summary.json"
+    if source_summary_path.is_file():
+        with source_summary_path.open("r", encoding="utf-8") as stream:
+            summary = json.load(stream)
+        if not isinstance(summary, dict):
+            raise TypeError("dataset_summary.json must contain a JSON object")
+        summary.update(_observation_metadata())
+        _write_json(output_root / "dataset_summary.json", summary)
+
+
 def _register_evaluation_reference_graphs(
     fingerprint_buckets: dict,
     exact_adjacencies: set[bytes],
@@ -760,7 +1039,7 @@ def _register_evaluation_reference_graphs(
         for relative_path in legacy_manifest[manifest_key]:
             source_path = LEGACY_V2_ROOT / relative_path
             with np.load(source_path, allow_pickle=False) as data:
-                _validate_graph_data(data)
+                _validate_reference_graph_data(data)
                 if int(data["num_nodes"]) > 50:
                     continue
                 adjacency = np.asarray(data["adjacency"], dtype=np.uint8)
@@ -810,137 +1089,171 @@ def generate_v2_dataset() -> None:
             f"Expected {EXPECTED_TRAIN_CELL_COUNT} train cells, got {cell_count}"
         )
 
-    for source_num_nodes in TRAIN_NODE_SIZES:
-        for graph_family in GRAPH_FAMILIES:
-            for target_mean_degree in _mean_degrees_for_size(source_num_nodes):
-                split_shuffle_seed = int(global_rng.integers(0, MAX_SEED))
-                for cell_index in range(TRAIN_GRAPHS_PER_CELL):
-                    for generation_attempt in range(
-                        1, MAX_GRAPH_GENERATION_ATTEMPTS + 1
-                    ):
-                        graph_seed = int(global_rng.integers(0, MAX_SEED))
-                        permutation_seed = int(global_rng.integers(0, MAX_SEED))
-                        dynamics_master_seed = int(global_rng.integers(0, MAX_SEED))
-                        if graph_family == "er":
-                            source_adjacency = _generate_er_graph(
-                                source_num_nodes, target_mean_degree, graph_seed
+    progress = tqdm(
+        total=EXPECTED_TRAIN_GRAPH_FILES,
+        desc="Generating expanded dataset",
+        ncols=120,
+        dynamic_ncols=False,
+        ascii=True,
+    )
+    try:
+        for source_num_nodes in TRAIN_NODE_SIZES:
+            for graph_family in GRAPH_FAMILIES:
+                for target_mean_degree in _mean_degrees_for_size(source_num_nodes):
+                    split_shuffle_seed = int(global_rng.integers(0, MAX_SEED))
+                    for cell_index in range(TRAIN_GRAPHS_PER_CELL):
+                        for generation_attempt in range(
+                            1, MAX_GRAPH_GENERATION_ATTEMPTS + 1
+                        ):
+                            graph_seed = int(global_rng.integers(0, MAX_SEED))
+                            permutation_seed = int(global_rng.integers(0, MAX_SEED))
+                            dynamics_master_seed = int(
+                                global_rng.integers(0, MAX_SEED)
                             )
-                            ba_attachment_edges = -1
-                            ws_rewiring_probability = np.nan
-                        elif graph_family == "ws":
-                            source_adjacency = _generate_ws_graph(
-                                source_num_nodes, target_mean_degree, graph_seed
-                            )
-                            ba_attachment_edges = -1
-                            ws_rewiring_probability = WS_REWIRING_PROBABILITY
-                        else:
-                            source_adjacency, ba_attachment_edges = _generate_ba_graph(
-                                source_num_nodes, target_mean_degree, graph_seed
-                            )
-                            ws_rewiring_probability = np.nan
+                            if graph_family == "er":
+                                source_adjacency = _generate_er_graph(
+                                    source_num_nodes, target_mean_degree, graph_seed
+                                )
+                                ba_attachment_edges = -1
+                                ws_rewiring_probability = np.nan
+                            elif graph_family == "ws":
+                                source_adjacency = _generate_ws_graph(
+                                    source_num_nodes, target_mean_degree, graph_seed
+                                )
+                                ba_attachment_edges = -1
+                                ws_rewiring_probability = WS_REWIRING_PROBABILITY
+                            else:
+                                source_adjacency, ba_attachment_edges = (
+                                    _generate_ba_graph(
+                                        source_num_nodes,
+                                        target_mean_degree,
+                                        graph_seed,
+                                    )
+                                )
+                                ws_rewiring_probability = np.nan
 
-                        source_graph = nx.from_numpy_array(source_adjacency)
-                        lcc_adjacency, lcc_source_nodes = (
-                            _extract_largest_connected_component(source_adjacency)
-                        )
-                        num_nodes = lcc_adjacency.shape[0]
-                        if num_nodes < 2:
-                            continue
-                        wl_hash, class_id = _register_nonisomorphic_graph(
-                            nx.from_numpy_array(lcc_adjacency),
-                            fingerprint_buckets,
-                        )
-                        if class_id < 0:
-                            rejected_isomorphic_graphs += 1
-                            continue
-
-                        permuted_adjacency, node_permutation = _permute_adjacency(
-                            lcc_adjacency, permutation_seed
-                        )
-                        adjacency_key = permuted_adjacency.tobytes()
-                        if adjacency_key in exact_adjacencies:
-                            raise RuntimeError("Exact duplicate adjacency entered graph bank")
-                        exact_adjacencies.add(adjacency_key)
-                        final_statistics = _final_graph_statistics(permuted_adjacency)
-                        filename = (
-                            f"{graph_family}_srcn{source_num_nodes}_"
-                            f"k{target_mean_degree}_g{cell_index:03d}.npz"
-                        )
-                        filepath = (
-                            GRAPH_BANK_DIR / graph_family / f"srcn{source_num_nodes}"
-                            / filename
-                        )
-                        relative_path = filepath.relative_to(V2_ROOT).as_posix()
-                        data = {
-                            "adjacency": permuted_adjacency,
-                            "graph_family": graph_family,
-                            "source_num_nodes": np.int64(source_num_nodes),
-                            "num_nodes": np.int64(num_nodes),
-                            "lcc_num_nodes": np.int64(num_nodes),
-                            "target_mean_degree": np.int64(target_mean_degree),
-                            "source_num_edges": np.int64(source_graph.number_of_edges()),
-                            "source_num_connected_components": np.int64(
-                                nx.number_connected_components(source_graph)
-                            ),
-                            "source_num_isolated_nodes": np.int64(
-                                len(list(nx.isolates(source_graph)))
-                            ),
-                            "lcc_node_fraction": np.float64(
-                                num_nodes / source_num_nodes
-                            ),
-                            "lcc_source_nodes": lcc_source_nodes,
-                            "actual_num_edges": np.int64(
-                                final_statistics["actual_num_edges"]
-                            ),
-                            "actual_mean_degree": np.float64(
-                                final_statistics["actual_mean_degree"]
-                            ),
-                            "edge_density": np.float64(
-                                final_statistics["edge_density"]
-                            ),
-                            "degree_variance": np.float64(
-                                final_statistics["degree_variance"]
-                            ),
-                            "maximum_degree": np.int64(
-                                final_statistics["maximum_degree"]
-                            ),
-                            "graph_seed": np.int64(graph_seed),
-                            "graph_generation_attempt": np.int64(generation_attempt),
-                            "ba_attachment_edges": np.int64(ba_attachment_edges),
-                            "ws_rewiring_probability": np.float64(
-                                ws_rewiring_probability
-                            ),
-                            "permutation_seed": np.int64(permutation_seed),
-                            "node_permutation": node_permutation,
-                            "wl_hash": wl_hash,
-                            "isomorphism_class_id": np.int64(class_id),
-                            "split_shuffle_seed": np.int64(split_shuffle_seed),
-                            "num_steps": np.int64(NUM_STEPS),
-                        }
-                        data.update(
-                            _generate_dynamics_data(
-                                permuted_adjacency, dynamics_master_seed
+                            source_graph = nx.from_numpy_array(source_adjacency)
+                            lcc_adjacency, lcc_source_nodes = (
+                                _extract_largest_connected_component(source_adjacency)
                             )
-                        )
-                        _save_npz(filepath, data)
-                        train_records.append(
-                            {
-                                "path": relative_path,
+                            num_nodes = lcc_adjacency.shape[0]
+                            if num_nodes < 2:
+                                continue
+                            wl_hash, class_id = _register_nonisomorphic_graph(
+                                nx.from_numpy_array(lcc_adjacency),
+                                fingerprint_buckets,
+                            )
+                            if class_id < 0:
+                                rejected_isomorphic_graphs += 1
+                                continue
+
+                            permuted_adjacency, node_permutation = _permute_adjacency(
+                                lcc_adjacency, permutation_seed
+                            )
+                            adjacency_key = permuted_adjacency.tobytes()
+                            if adjacency_key in exact_adjacencies:
+                                raise RuntimeError(
+                                    "Exact duplicate adjacency entered graph bank"
+                                )
+                            exact_adjacencies.add(adjacency_key)
+                            final_statistics = _final_graph_statistics(
+                                permuted_adjacency
+                            )
+                            filename = (
+                                f"{graph_family}_srcn{source_num_nodes}_"
+                                f"k{target_mean_degree}_g{cell_index:03d}.npz"
+                            )
+                            filepath = (
+                                GRAPH_BANK_DIR
+                                / graph_family
+                                / f"srcn{source_num_nodes}"
+                                / filename
+                            )
+                            relative_path = filepath.relative_to(V2_ROOT).as_posix()
+                            data = {
+                                "adjacency": permuted_adjacency,
                                 "graph_family": graph_family,
-                                "source_num_nodes": source_num_nodes,
-                                "num_nodes": num_nodes,
-                                "target_mean_degree": target_mean_degree,
-                                "isomorphism_class_id": class_id,
-                                "role": "base_train",
+                                "source_num_nodes": np.int64(source_num_nodes),
+                                "num_nodes": np.int64(num_nodes),
+                                "lcc_num_nodes": np.int64(num_nodes),
+                                "target_mean_degree": np.int64(target_mean_degree),
+                                "source_num_edges": np.int64(
+                                    source_graph.number_of_edges()
+                                ),
+                                "source_num_connected_components": np.int64(
+                                    nx.number_connected_components(source_graph)
+                                ),
+                                "source_num_isolated_nodes": np.int64(
+                                    len(list(nx.isolates(source_graph)))
+                                ),
+                                "lcc_node_fraction": np.float64(
+                                    num_nodes / source_num_nodes
+                                ),
+                                "lcc_source_nodes": lcc_source_nodes,
+                                "actual_num_edges": np.int64(
+                                    final_statistics["actual_num_edges"]
+                                ),
+                                "actual_mean_degree": np.float64(
+                                    final_statistics["actual_mean_degree"]
+                                ),
+                                "edge_density": np.float64(
+                                    final_statistics["edge_density"]
+                                ),
+                                "degree_variance": np.float64(
+                                    final_statistics["degree_variance"]
+                                ),
+                                "maximum_degree": np.int64(
+                                    final_statistics["maximum_degree"]
+                                ),
+                                "graph_seed": np.int64(graph_seed),
+                                "graph_generation_attempt": np.int64(
+                                    generation_attempt
+                                ),
+                                "ba_attachment_edges": np.int64(
+                                    ba_attachment_edges
+                                ),
+                                "ws_rewiring_probability": np.float64(
+                                    ws_rewiring_probability
+                                ),
+                                "permutation_seed": np.int64(permutation_seed),
+                                "node_permutation": node_permutation,
+                                "wl_hash": wl_hash,
+                                "isomorphism_class_id": np.int64(class_id),
+                                "split_shuffle_seed": np.int64(split_shuffle_seed),
+                                "num_steps": np.int64(NUM_STEPS),
                             }
-                        )
-                        break
-                    else:
-                        raise RuntimeError(
-                            "Failed to generate a unique train graph for "
-                            f"({graph_family}, {source_num_nodes}, "
-                            f"{target_mean_degree}, {cell_index})"
-                        )
+                            data.update(
+                                _generate_dynamics_data(
+                                    permuted_adjacency, dynamics_master_seed
+                                )
+                            )
+                            _save_npz(filepath, data)
+                            train_records.append(
+                                {
+                                    "path": relative_path,
+                                    "graph_family": graph_family,
+                                    "source_num_nodes": source_num_nodes,
+                                    "num_nodes": num_nodes,
+                                    "target_mean_degree": target_mean_degree,
+                                    "isomorphism_class_id": class_id,
+                                    "role": "base_train",
+                                }
+                            )
+                            progress.set_postfix(
+                                family=graph_family,
+                                N=source_num_nodes,
+                                k=target_mean_degree,
+                            )
+                            progress.update(1)
+                            break
+                        else:
+                            raise RuntimeError(
+                                "Failed to generate a unique train graph for "
+                                f"({graph_family}, {source_num_nodes}, "
+                                f"{target_mean_degree}, {cell_index})"
+                            )
+    finally:
+        progress.close()
 
     if len(train_records) != EXPECTED_TRAIN_GRAPH_FILES:
         raise RuntimeError(
@@ -983,9 +1296,54 @@ def generate_v2_dataset() -> None:
         "training_bank_policy": "fully_regenerated_75_per_cell",
         "rejected_isomorphic_graphs": rejected_isomorphic_graphs,
         "manifest_files": ["manifests/iid_all_families.json"],
+        **_observation_metadata(),
     }
     _write_json(SUMMARY_PATH, summary)
 
 
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Generate RESCENE v2 graph/dynamics datasets."
+    )
+    parser.add_argument(
+        "command",
+        nargs="?",
+        choices=("generate-expanded",),
+        help=(
+            "Optional: generate the complete expanded graph bank. Without a "
+            "command, regenerate both fixed obs1000 dynamics datasets."
+        ),
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = _parse_args()
+    if args.command == "generate-expanded":
+        generate_v2_dataset()
+        return
+
+    print("[1/2] Regenerating validation/test dynamics")
+    print(f"Source: {LEGACY_V2_ROOT}")
+    print(f"Output: {OBS1000_EVAL_ROOT}")
+    regenerate_dynamics(
+        source_root=LEGACY_V2_ROOT,
+        output_root=OBS1000_EVAL_ROOT,
+    )
+    print("[1/2] Validation/test dynamics completed.")
+
+    print("[2/2] Regenerating expanded training dynamics")
+    print(f"Source: {V2_ROOT}")
+    print(f"Output: {OBS1000_TRAIN_ROOT}")
+    regenerate_dynamics(
+        source_root=V2_ROOT,
+        output_root=OBS1000_TRAIN_ROOT,
+    )
+
+    print("Obs1000 dataset generation completed.")
+    print(f"Evaluation root: {OBS1000_EVAL_ROOT}")
+    print(f"Training root: {OBS1000_TRAIN_ROOT}")
+
+
 if __name__ == "__main__":
-    generate_v2_dataset()
+    main()

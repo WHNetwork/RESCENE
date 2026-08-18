@@ -21,7 +21,7 @@ from sklearn.metrics import (
     precision_recall_curve,
     roc_auc_score,
 )
-from torch import nn
+from torch.nn import functional as F
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
@@ -33,16 +33,16 @@ if str(PROJECT_ROOT) not in sys.path:
 from modeling.v3_supervised_structural import (  # noqa: E402
     RESCENESupervisedStructuralModel,
 )
-from training.train_v3_langevin_ebm import (  # noqa: E402
+from data_loading.structural import (  # noqa: E402
     MAX_NUM_NODES,
-    SameNodeCountBatchSampler,
-    V3LangevinTrainingDataset,
-    _collate_same_node_count,
+    StructuralTrainingDataset,
+    TrainingSameNodeCountBatchSampler,
     _scalar_int,
+    collate_structural_training_batch,
 )
 
 
-EPOCHS = 60
+EPOCHS = 50
 BATCH_SIZE = 4
 NUM_WORKERS = 0
 LEARNING_RATE = 1.0e-3
@@ -52,11 +52,11 @@ THRESHOLD_CANDIDATES = tuple(np.linspace(0.05, 0.95, 19).tolist())
 
 MODEL_CONFIG = {
     "input_dim": 1,
-    "d_model": 64,
+    "d_model": 128,
     "n_heads": 4,
     "tcn_layers": 2,
-    "temporal_layers": 1,
-    "node_layers": 1,
+    "temporal_layers": 2,
+    "node_layers": 2,
     "dropout": 0.1,
 }
 
@@ -79,40 +79,64 @@ def _upper_triangle(values: torch.Tensor) -> torch.Tensor:
     return values[:, upper[0], upper[1]]
 
 
-def _training_pos_weight(dataset: V3LangevinTrainingDataset) -> float:
-    positive_edges = 0.0
-    total_edges = 0
+def _graph_balanced_bce(
+    logits: torch.Tensor,
+    adjacency: torch.Tensor,
+) -> torch.Tensor:
+    if logits.ndim != 3 or logits.shape != adjacency.shape:
+        raise ValueError("logits and adjacency must have matching [B, N, N] shapes")
+    upper_logits = _upper_triangle(logits)
+    upper_targets = _upper_triangle(adjacency)
+    if not torch.all((upper_targets == 0) | (upper_targets == 1)):
+        raise ValueError("adjacency targets must be binary")
+    pair_losses = F.binary_cross_entropy_with_logits(
+        upper_logits,
+        upper_targets,
+        reduction="none",
+    )
+    graph_losses = []
+    for graph_index in range(int(logits.shape[0])):
+        positive_mask = upper_targets[graph_index] == 1
+        negative_mask = upper_targets[graph_index] == 0
+        has_positive = bool(positive_mask.any())
+        has_negative = bool(negative_mask.any())
+        if has_positive and has_negative:
+            graph_loss = (
+                0.5 * pair_losses[graph_index][positive_mask].mean()
+                + 0.5 * pair_losses[graph_index][negative_mask].mean()
+            )
+        elif has_positive:
+            graph_loss = pair_losses[graph_index][positive_mask].mean()
+        elif has_negative:
+            graph_loss = pair_losses[graph_index][negative_mask].mean()
+        else:
+            raise ValueError("graph has no upper-triangle node pairs")
+        graph_losses.append(graph_loss)
+    return torch.stack(graph_losses).mean()
+
+
+def _count_single_class_graph_samples(dataset: StructuralTrainingDataset) -> int:
+    single_class_graphs = 0
     for sample_index in range(len(dataset)):
-        adjacency = dataset[sample_index]["adjacency"].unsqueeze(0)
-        labels = _upper_triangle(adjacency)
-        positive_edges += float(labels.sum().item())
-        total_edges += labels.numel()
-    negative_edges = total_edges - positive_edges
-    if positive_edges <= 0 or negative_edges <= 0:
-        raise ValueError("training split must contain both positive and negative edges")
-    return negative_edges / positive_edges
+        labels = _upper_triangle(dataset.load_adjacency(sample_index).unsqueeze(0))
+        if torch.unique(labels).numel() < 2:
+            single_class_graphs += 1
+    return single_class_graphs
 
 
-def _count_complete_graph_samples(dataset: V3LangevinTrainingDataset) -> int:
-    complete_graphs = 0
-    for sample_index in range(len(dataset)):
-        labels = _upper_triangle(
-            dataset[sample_index]["adjacency"].unsqueeze(0)
-        )
-        if float(labels.sum().item()) == labels.numel():
-            complete_graphs += 1
-    return complete_graphs
-
-
-def _binary_metrics(labels: np.ndarray, scores: np.ndarray) -> dict[str, float]:
-    if labels.sum() == 0 or labels.sum() == labels.size:
-        raise ValueError("ROC-AUC is undefined for an empty or complete graph")
+def _ranking_metrics(
+    labels: np.ndarray,
+    scores: np.ndarray,
+) -> tuple[float, float, float | None]:
     precision, recall, _ = precision_recall_curve(labels, scores)
-    return {
-        "average_precision": float(average_precision_score(labels, scores)),
-        "roc_auc": float(roc_auc_score(labels, scores)),
-        "pr_auc": float(auc(recall[::-1], precision[::-1])),
-    }
+    roc_auc = None
+    if np.unique(labels).size == 2:
+        roc_auc = float(roc_auc_score(labels, scores))
+    return (
+        float(average_precision_score(labels, scores)),
+        float(auc(recall[::-1], precision[::-1])),
+        roc_auc,
+    )
 
 
 def _threshold_metrics(
@@ -135,7 +159,6 @@ def train_one_epoch(
     model: RESCENESupervisedStructuralModel,
     loader: DataLoader,
     optimizer: torch.optim.Optimizer,
-    criterion: nn.BCEWithLogitsLoss,
     device: torch.device,
 ) -> float:
     model.train()
@@ -154,7 +177,7 @@ def train_one_epoch(
         adjacency = batch["adjacency"].to(device)
         optimizer.zero_grad()
         logits = model(x)
-        loss = criterion(_upper_triangle(logits), _upper_triangle(adjacency))
+        loss = _graph_balanced_bce(logits, adjacency)
         loss.backward()
         optimizer.step()
         batch_size = int(x.shape[0])
@@ -167,7 +190,6 @@ def train_one_epoch(
 def validate(
     model: RESCENESupervisedStructuralModel,
     loader: DataLoader,
-    criterion: nn.BCEWithLogitsLoss,
     device: torch.device,
 ) -> dict[str, float]:
     model.eval()
@@ -175,8 +197,10 @@ def validate(
     sample_count = 0
     graph_labels: list[np.ndarray] = []
     graph_scores: list[np.ndarray] = []
-    graph_metrics = []
-    skipped_complete_graphs = 0
+    average_precision_values = []
+    pr_auc_values = []
+    roc_auc_values = []
+    single_class_graphs = 0
     progress = tqdm(
         loader,
         desc="Validation",
@@ -190,26 +214,32 @@ def validate(
             x = batch["x"].to(device)
             adjacency = batch["adjacency"].to(device)
             logits = model(x)
-            loss = criterion(_upper_triangle(logits), _upper_triangle(adjacency))
+            loss = _graph_balanced_bce(logits, adjacency)
             labels = _upper_triangle(adjacency).cpu().numpy()
             scores = torch.sigmoid(_upper_triangle(logits)).cpu().numpy()
             for graph_index in range(int(x.shape[0])):
-                if labels[graph_index].sum() == labels[graph_index].size:
-                    skipped_complete_graphs += 1
-                    continue
                 graph_labels.append(labels[graph_index])
                 graph_scores.append(scores[graph_index])
-                graph_metrics.append(
-                    _binary_metrics(labels[graph_index], scores[graph_index])
+                average_precision, pr_auc, roc_auc = _ranking_metrics(
+                    labels[graph_index],
+                    scores[graph_index],
                 )
+                average_precision_values.append(average_precision)
+                pr_auc_values.append(pr_auc)
+                if roc_auc is None:
+                    single_class_graphs += 1
+                else:
+                    roc_auc_values.append(roc_auc)
             batch_size = int(x.shape[0])
             loss_sum += float(loss.item()) * batch_size
             sample_count += batch_size
 
     print(
-        "Validation skipped complete graphs from metrics: "
-        f"{skipped_complete_graphs}"
+        "Validation graphs excluded from ROC-AUC only: "
+        f"{single_class_graphs}"
     )
+    if not roc_auc_values:
+        raise ValueError("validation contains no graph with defined ROC-AUC")
 
     threshold_results = [
         (threshold, *_threshold_metrics(graph_labels, graph_scores, threshold))
@@ -221,13 +251,9 @@ def validate(
     )
     return {
         "loss": loss_sum / sample_count,
-        "average_precision": float(
-            np.mean([metrics["average_precision"] for metrics in graph_metrics])
-        ),
-        "roc_auc": float(
-            np.mean([metrics["roc_auc"] for metrics in graph_metrics])
-        ),
-        "pr_auc": float(np.mean([metrics["pr_auc"] for metrics in graph_metrics])),
+        "average_precision": float(np.mean(average_precision_values)),
+        "roc_auc": float(np.mean(roc_auc_values)),
+        "pr_auc": float(np.mean(pr_auc_values)),
         "selected_threshold": float(selected_threshold),
         "f1": selected_f1,
         "jaccard": selected_jaccard,
@@ -298,17 +324,28 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--train-root",
         type=Path,
-        default=PROJECT_ROOT / "data_generation" / "data" / "v2_expanded_5k",
+        default=(
+            PROJECT_ROOT
+            / "data_generation"
+            / "data"
+            / "v2_expanded_5k_obs1000"
+        ),
     )
     parser.add_argument(
         "--validation-root",
         type=Path,
-        default=PROJECT_ROOT / "data_generation" / "data" / "v2",
+        default=PROJECT_ROOT / "data_generation" / "data" / "v2_obs1000",
     )
     parser.add_argument(
         "--output-dir",
         type=Path,
         default=PROJECT_ROOT / "runs" / "v3_supervised_structural",
+    )
+    parser.add_argument(
+        "--observation-budget",
+        type=int,
+        default=100,
+        help="Number of dynamics transitions used per graph/dynamics sample.",
     )
     parser.add_argument(
         "--device",
@@ -334,34 +371,50 @@ def main() -> None:
     validation_filter_statistics = _manifest_node_filter_statistics(
         args.validation_root, "validation"
     )
-    train_dataset = V3LangevinTrainingDataset("train", args.train_root)
-    validation_dataset = V3LangevinTrainingDataset(
-        "validation", args.validation_root
+    train_dataset = StructuralTrainingDataset(
+        "train",
+        args.train_root,
+        observation_budget=args.observation_budget,
+        randomize_support_rollouts=True,
+        sampling_seed=SEED,
     )
-    validation_complete_graph_samples = _count_complete_graph_samples(
+    validation_dataset = StructuralTrainingDataset(
+        "validation",
+        args.validation_root,
+        observation_budget=args.observation_budget,
+        randomize_support_rollouts=False,
+        sampling_seed=SEED,
+    )
+    if (
+        train_dataset.num_steps_per_rollout
+        != validation_dataset.num_steps_per_rollout
+    ):
+        raise ValueError("train and validation num_steps_per_rollout must match")
+    if (
+        train_dataset.selected_support_rollouts
+        != validation_dataset.selected_support_rollouts
+    ):
+        raise ValueError("train and validation selected support rollouts must match")
+    validation_single_class_samples = _count_single_class_graph_samples(
         validation_dataset
     )
     train_loader = DataLoader(
         train_dataset,
-        batch_sampler=SameNodeCountBatchSampler(
+        batch_sampler=TrainingSameNodeCountBatchSampler(
             train_dataset, BATCH_SIZE, shuffle=True
         ),
         num_workers=NUM_WORKERS,
-        collate_fn=_collate_same_node_count,
+        collate_fn=collate_structural_training_batch,
         pin_memory=device.type == "cuda",
     )
     validation_loader = DataLoader(
         validation_dataset,
-        batch_sampler=SameNodeCountBatchSampler(
+        batch_sampler=TrainingSameNodeCountBatchSampler(
             validation_dataset, BATCH_SIZE, shuffle=False
         ),
         num_workers=NUM_WORKERS,
-        collate_fn=_collate_same_node_count,
+        collate_fn=collate_structural_training_batch,
         pin_memory=device.type == "cuda",
-    )
-    pos_weight = _training_pos_weight(train_dataset)
-    criterion = nn.BCEWithLogitsLoss(
-        pos_weight=torch.tensor(pos_weight, device=device)
     )
     model = RESCENESupervisedStructuralModel(**MODEL_CONFIG).to(device)
     optimizer = torch.optim.AdamW(
@@ -386,9 +439,15 @@ def main() -> None:
         "validation_sample_count": len(validation_dataset),
         "train_manifest_filter_statistics": train_filter_statistics,
         "validation_manifest_filter_statistics": validation_filter_statistics,
-        "validation_complete_graph_samples_excluded_from_metrics": (
-            validation_complete_graph_samples
+        "validation_single_class_samples_excluded_from_roc_auc": (
+            validation_single_class_samples
         ),
+        "observation_budget": train_dataset.observation_budget,
+        "num_steps_per_rollout": train_dataset.num_steps_per_rollout,
+        "selected_support_rollouts": train_dataset.selected_support_rollouts,
+        "train_rollout_sampling": "epoch_random_condition_balanced",
+        "validation_rollout_sampling": "deterministic_condition_balanced",
+        "rollout_sampling_seed": SEED,
         "output_dir": str(output_dir),
         "model_config": MODEL_CONFIG,
         "epochs": EPOCHS,
@@ -397,7 +456,9 @@ def main() -> None:
         "learning_rate": LEARNING_RATE,
         "weight_decay": WEIGHT_DECAY,
         "seed": SEED,
-        "pos_weight": pos_weight,
+        "loss": "graph_balanced_bce",
+        "graph_loss_positive_weight": 0.5,
+        "graph_loss_negative_weight": 0.5,
         "threshold_candidates": list(THRESHOLD_CANDIDATES),
         "device": str(device),
     }
@@ -414,10 +475,11 @@ def main() -> None:
     best_epoch = 0
     best_threshold = 0.5
     for epoch in range(1, EPOCHS + 1):
+        train_dataset.set_epoch(epoch)
         train_loss = train_one_epoch(
-            model, train_loader, optimizer, criterion, device
+            model, train_loader, optimizer, device
         )
-        validation = validate(model, validation_loader, criterion, device)
+        validation = validate(model, validation_loader, device)
         row: dict[str, float | int] = {
             "epoch": epoch,
             "train_loss": train_loss,
@@ -452,7 +514,7 @@ def main() -> None:
             "validation_selected_threshold": validation["selected_threshold"],
             "validation_average_precision": validation["average_precision"],
         }
-        torch.save(checkpoint, output_dir / f"epoch_{epoch:03d}.pt")
+        torch.save(checkpoint, output_dir / "last.pt")
         if validation["average_precision"] > best_average_precision:
             best_average_precision = validation["average_precision"]
             best_epoch = epoch
@@ -474,6 +536,7 @@ def main() -> None:
     wandb.save(str(output_dir / "config.json"))
     wandb.save(str(output_dir / "history.csv"))
     wandb.save(str(output_dir / "best.pt"))
+    wandb.save(str(output_dir / "last.pt"))
     wandb.finish()
 
 

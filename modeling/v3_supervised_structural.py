@@ -7,7 +7,7 @@ import math
 import torch
 from torch import nn
 
-from modeling.v3_langevin_ebm import (
+from modeling.components import (
     CausalTCNBlock,
     _sinusoidal_position_encoding,
 )
@@ -51,7 +51,7 @@ class RESCENESupervisedStructuralModel(nn.Module):
             dropout=dropout,
             activation="gelu",
             batch_first=True,
-            norm_first=False,
+            norm_first=True,
         )
         self.temporal_transformer = nn.TransformerEncoder(
             temporal_layer,
@@ -65,7 +65,7 @@ class RESCENESupervisedStructuralModel(nn.Module):
             dropout=dropout,
             activation="gelu",
             batch_first=True,
-            norm_first=False,
+            norm_first=True,
         )
         self.node_transformer = nn.TransformerEncoder(
             node_layer,
