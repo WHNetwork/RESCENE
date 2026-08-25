@@ -12,6 +12,7 @@ from modeling.v3_supervised_structural import RESCENESupervisedStructuralModel
 
 
 DEFAULT_SCALES = (10, 15, 20)
+WINDOW_ROUTING_VERSION = "greedy_uncovered_pair_packing_v1"
 SCALE_FUSION_CONFIG = {
     "d_model": 32,
     "n_heads": 4,
@@ -62,7 +63,7 @@ def _rank_nodes(scores: torch.Tensor, excluded: set[int]) -> list[int]:
 def build_full_coverage_windows(
     lagged_scores: torch.Tensor,
     window_size: int,
-) -> tuple[list[tuple[int, ...]], torch.Tensor]:
+) -> tuple[list[tuple[int, ...]], torch.Tensor, dict[str, float | int]]:
     """Build deterministic priority windows and rescue every uncovered pair."""
     if lagged_scores.ndim != 2 or lagged_scores.shape[0] != lagged_scores.shape[1]:
         raise ValueError("lagged_scores must be square")
@@ -78,39 +79,77 @@ def build_full_coverage_windows(
     windows: list[tuple[int, ...]] = []
     window_sets: set[frozenset[int]] = set()
     coverage = torch.zeros((num_nodes, num_nodes), dtype=torch.long)
+    uncovered_pairs = ~torch.eye(num_nodes, dtype=torch.bool)
 
-    def add_window(nodes: tuple[int, ...]) -> None:
+    def add_window(nodes: tuple[int, ...]) -> bool:
         if len(nodes) != window_size or len(set(nodes)) != window_size:
             raise RuntimeError("window contains duplicate or missing nodes")
         key = frozenset(nodes)
         if key in window_sets:
-            return
+            return False
         window_sets.add(key)
         windows.append(nodes)
         indices = torch.tensor(nodes, dtype=torch.long)
         coverage[indices[:, None], indices[None, :]] += 1
+        uncovered_pairs[indices[:, None], indices[None, :]] = False
+        return True
 
     for anchor in range(num_nodes):
         context = _rank_nodes(routing_scores[anchor], {anchor})
         add_window((anchor, *context[: window_size - 1]))
-
-    for first in range(num_nodes):
-        for second in range(first + 1, num_nodes):
-            if int(coverage[first, second]) > 0:
-                continue
-            context_scores = torch.maximum(
-                routing_scores[first],
-                routing_scores[second],
-            )
-            context = _rank_nodes(context_scores, {first, second})
-            add_window(
-                (first, second, *context[: window_size - 2])
-            )
+    anchor_window_count = len(windows)
 
     upper = torch.triu_indices(num_nodes, num_nodes, offset=1)
+    uncovered_pairs_after_anchor = int(
+        uncovered_pairs[upper[0], upper[1]].sum().item()
+    )
+    while True:
+        uncovered = uncovered_pairs[upper[0], upper[1]]
+        if not bool(uncovered.any()):
+            break
+        uncovered_position = int(torch.nonzero(uncovered, as_tuple=False)[0, 0])
+        first = int(upper[0, uncovered_position])
+        second = int(upper[1, uncovered_position])
+        selected = [first, second]
+        seed_scores = torch.maximum(
+            routing_scores[first],
+            routing_scores[second],
+        )
+        while len(selected) < window_size:
+            new_pair_counts = uncovered_pairs[:, selected].sum(dim=1)
+            selected_indices = torch.tensor(selected, dtype=torch.long)
+            new_pair_counts[selected_indices] = -1
+            best_new_pair_count = int(new_pair_counts.max().item())
+            eligible = new_pair_counts == best_new_pair_count
+            eligible_scores = seed_scores.masked_fill(
+                ~eligible,
+                -torch.inf,
+            )
+            best_routing_score = eligible_scores.max()
+            chosen = int(
+                torch.nonzero(
+                    eligible & (eligible_scores == best_routing_score),
+                    as_tuple=False,
+                )[0, 0]
+            )
+            selected.append(chosen)
+        if not add_window(tuple(selected)):
+            raise RuntimeError("greedy rescue produced a duplicate window")
+
     if bool((coverage[upper[0], upper[1]] < 1).any()):
         raise RuntimeError(f"K={window_size} routing left uncovered node pairs")
-    return windows, coverage
+    off_diagonal_coverage = coverage[upper[0], upper[1]].to(torch.float32)
+    statistics: dict[str, float | int] = {
+        "window_count": len(windows),
+        "anchor_window_count": anchor_window_count,
+        "rescue_window_count": len(windows) - anchor_window_count,
+        "uncovered_pairs_after_anchor": uncovered_pairs_after_anchor,
+        "naive_rescue_window_upper_bound": uncovered_pairs_after_anchor,
+        "coverage_min": int(off_diagonal_coverage.min().item()),
+        "coverage_mean": float(off_diagonal_coverage.mean().item()),
+        "coverage_max": int(off_diagonal_coverage.max().item()),
+    }
+    return windows, coverage, statistics
 
 
 class ScaleFusionTransformer(nn.Module):
@@ -216,20 +255,28 @@ class LargeMultiscaleStructuralModel(nn.Module):
         if window_batch_size <= 0:
             raise ValueError("window_batch_size must be positive")
         num_nodes = int(x.shape[1])
-        windows, coverage = build_full_coverage_windows(lagged_scores, scale)
+        windows, coverage, _ = build_full_coverage_windows(lagged_scores, scale)
         logit_sum = x.new_zeros(num_nodes * num_nodes)
         kernel = self.kernels[str(scale)]
+        windows_tensor = torch.as_tensor(
+            windows,
+            dtype=torch.long,
+            device=x.device,
+        )
         for start in range(0, len(windows), window_batch_size):
-            window_batch = windows[start : start + window_batch_size]
-            window_indices = torch.tensor(
-                window_batch,
-                dtype=torch.long,
-                device=x.device,
+            window_indices = windows_tensor[start : start + window_batch_size]
+            batch_windows = int(window_indices.shape[0])
+            selected = x.index_select(
+                dim=1,
+                index=window_indices.reshape(-1),
             )
-            local_x = torch.stack(
-                [x[:, indices, :, :] for indices in window_indices],
-                dim=0,
-            )
+            local_x = selected.reshape(
+                int(x.shape[0]),
+                batch_windows,
+                scale,
+                int(x.shape[2]),
+                int(x.shape[3]),
+            ).permute(1, 0, 2, 3, 4)
             local_logits = kernel(local_x)
             global_indices = (
                 window_indices[:, :, None] * num_nodes

@@ -146,6 +146,53 @@ def _validate_disjoint_pools(
         raise ValueError(f"{dynamics} support and query pools overlap")
 
 
+def _extract_full_dynamics_rollouts(
+    data: np.lib.npyio.NpzFile,
+    dynamics: str,
+    num_nodes: int,
+    observation_budget: int,
+) -> np.ndarray:
+    states_key = f"{dynamics}_states"
+    for field in (states_key, "num_steps"):
+        if field not in data:
+            raise KeyError(f"missing required NPZ field: {field}")
+    num_steps = _scalar_int(data["num_steps"], "num_steps")
+    selected_rollouts = _selected_rollout_count(
+        observation_budget,
+        num_steps,
+    )
+    states = np.asarray(data[states_key])
+    if dynamics == "voter":
+        if states.ndim != 3 or states.shape[1:] != (
+            num_steps + 1,
+            num_nodes,
+        ):
+            raise ValueError("voter states have an invalid shape")
+        candidates = states
+    else:
+        if states.ndim != 4 or states.shape[2:] != (
+            num_steps + 1,
+            num_nodes,
+        ):
+            raise ValueError(f"{dynamics} states have an invalid shape")
+        candidates = states.transpose(1, 0, 2, 3).reshape(
+            -1,
+            num_steps + 1,
+            num_nodes,
+        )
+    if candidates.shape[0] < selected_rollouts:
+        raise ValueError(
+            f"{dynamics} complete rollout pool is smaller than observation_budget"
+        )
+    selected = candidates[:selected_rollouts]
+    if states.dtype != np.uint8 or not np.all((selected == 0) | (selected == 1)):
+        raise ValueError(f"{dynamics} states must be binary uint8")
+    return np.transpose(selected, (0, 2, 1))[..., None].astype(
+        np.float32,
+        copy=False,
+    )
+
+
 class LargeGraphDynamicsDataset(Dataset):
     """Manifest samples filtered by actual LCC node count, without the old N<=50 cap."""
 
@@ -160,6 +207,8 @@ class LargeGraphDynamicsDataset(Dataset):
         randomize_rollouts: bool = False,
         sampling_seed: int = 0,
         include_adjacency: bool = True,
+        full_dynamics: bool = False,
+        source_num_nodes_filter: int | None = None,
     ) -> None:
         if not isinstance(observation_budget, int):
             raise ValueError("observation_budget must be an integer")
@@ -182,6 +231,13 @@ class LargeGraphDynamicsDataset(Dataset):
             raise ValueError("randomize_rollouts must be boolean")
         if not isinstance(include_adjacency, bool):
             raise ValueError("include_adjacency must be boolean")
+        if not isinstance(full_dynamics, bool):
+            raise ValueError("full_dynamics must be boolean")
+        if source_num_nodes_filter is not None and (
+            not isinstance(source_num_nodes_filter, int)
+            or source_num_nodes_filter < 2
+        ):
+            raise ValueError("source_num_nodes_filter must be at least 2")
         if not isinstance(sampling_seed, int) or sampling_seed < 0:
             raise ValueError("sampling_seed must be a non-negative integer")
 
@@ -194,6 +250,8 @@ class LargeGraphDynamicsDataset(Dataset):
         self.randomize_rollouts = randomize_rollouts
         self.sampling_seed = sampling_seed
         self.include_adjacency = include_adjacency
+        self.full_dynamics = full_dynamics
+        self.source_num_nodes_filter = source_num_nodes_filter
         self.epoch = 0
 
         manifest_path = self.data_root / "manifests" / "iid_all_families.json"
@@ -229,9 +287,15 @@ class LargeGraphDynamicsDataset(Dataset):
                     f"source_num_nodes is smaller than num_nodes: {relative_path}"
                 )
             available_node_counts.add(num_nodes)
-            if min_nodes <= num_nodes <= max_nodes:
+            retained = (
+                source_num_nodes == source_num_nodes_filter
+                if source_num_nodes_filter is not None
+                else min_nodes <= num_nodes <= max_nodes
+            )
+            if retained:
                 _selected_rollout_count(observation_budget, num_steps)
-                _selected_rollout_count(query_observation_budget, num_steps)
+                if not full_dynamics:
+                    _selected_rollout_count(query_observation_budget, num_steps)
                 retained_graphs.append(
                     (relative_path, num_nodes, source_num_nodes, graph_family)
                 )
@@ -240,14 +304,20 @@ class LargeGraphDynamicsDataset(Dataset):
         self.available_node_counts = sorted(available_node_counts)
         self.retained_graph_count = len(retained_graphs)
         print(f"{split}: available actual num_nodes={self.available_node_counts}")
-        print(
-            f"{split}: retained graphs in [{min_nodes}, {max_nodes}]="
-            f"{self.retained_graph_count}"
-        )
+        if source_num_nodes_filter is None:
+            print(
+                f"{split}: retained graphs in [{min_nodes}, {max_nodes}]="
+                f"{self.retained_graph_count}"
+            )
+        else:
+            print(
+                f"{split}: retained graphs with source_num_nodes="
+                f"{source_num_nodes_filter}: {self.retained_graph_count}"
+            )
         if not retained_graphs:
             raise ValueError(
-                f"split {split!r} contains no graphs with actual num_nodes in "
-                f"[{min_nodes}, {max_nodes}]"
+                f"split {split!r} contains no graphs matching the requested "
+                "large-source filter"
             )
         if len(num_steps_values) != 1:
             raise ValueError("all retained graphs must share one num_steps value")
@@ -262,6 +332,7 @@ class LargeGraphDynamicsDataset(Dataset):
             observation_budget,
             self.num_steps_per_rollout,
         )
+        self.selected_dynamics_rollouts = self.selected_support_rollouts
         self.selected_query_rollouts = _selected_rollout_count(
             query_observation_budget,
             self.num_steps_per_rollout,
@@ -287,9 +358,22 @@ class LargeGraphDynamicsDataset(Dataset):
         graph_path = self.data_root / relative_path
         with np.load(graph_path, allow_pickle=False) as data:
             num_nodes = _scalar_int(data["num_nodes"], "num_nodes")
+            if self.full_dynamics:
+                dynamics_trajectories = _extract_full_dynamics_rollouts(
+                    data,
+                    dynamics,
+                    num_nodes,
+                    self.observation_budget,
+                )
+                adjacency = None
+                if self.include_adjacency:
+                    adjacency = np.asarray(data["adjacency"])
+            else:
+                dynamics_trajectories = None
+                adjacency = None
             support_rng = None
             query_rng = None
-            if self.randomize_rollouts:
+            if self.randomize_rollouts and not self.full_dynamics:
                 support_rng = np.random.default_rng(
                     np.random.SeedSequence(
                         [self.sampling_seed, self.epoch, sample_index, 0]
@@ -300,39 +384,42 @@ class LargeGraphDynamicsDataset(Dataset):
                         [self.sampling_seed, self.epoch, sample_index, 1]
                     )
                 )
-            _validate_disjoint_pools(data, dynamics)
-            support_trajectories = _extract_pool_rollouts(
-                data,
-                dynamics,
-                "support",
-                num_nodes,
-                self.observation_budget,
-                support_rng,
-            )
-            query_trajectories = _extract_pool_rollouts(
-                data,
-                dynamics,
-                "query",
-                num_nodes,
-                self.query_observation_budget,
-                query_rng,
-            )
-            adjacency = None
-            if self.include_adjacency:
-                adjacency = np.asarray(data["adjacency"])
+            if not self.full_dynamics:
+                _validate_disjoint_pools(data, dynamics)
+                support_trajectories = _extract_pool_rollouts(
+                    data,
+                    dynamics,
+                    "support",
+                    num_nodes,
+                    self.observation_budget,
+                    support_rng,
+                )
+                query_trajectories = _extract_pool_rollouts(
+                    data,
+                    dynamics,
+                    "query",
+                    num_nodes,
+                    self.query_observation_budget,
+                    query_rng,
+                )
+                if self.include_adjacency:
+                    adjacency = np.asarray(data["adjacency"])
 
         if num_nodes != expected_num_nodes:
             raise ValueError("num_nodes changed after dataset indexing")
-        sample = {
+        sample: dict[str, Any] = {
             "sample_index": int(sample_index),
             "relative_path": relative_path,
             "dynamics": dynamics,
             "source_num_nodes": source_num_nodes,
             "num_nodes": num_nodes,
             "graph_family": graph_family,
-            "support_x": torch.from_numpy(support_trajectories),
-            "query_x": torch.from_numpy(query_trajectories),
         }
+        if self.full_dynamics:
+            sample["dynamics_x"] = torch.from_numpy(dynamics_trajectories)
+        else:
+            sample["support_x"] = torch.from_numpy(support_trajectories)
+            sample["query_x"] = torch.from_numpy(query_trajectories)
         if adjacency is not None:
             _validate_adjacency(adjacency, num_nodes, expected_num_nodes)
             sample["adjacency"] = torch.from_numpy(
