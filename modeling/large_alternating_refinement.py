@@ -1,4 +1,4 @@
-"""Frozen multiscale initialization and per-graph logit refinement."""
+"""Frozen multiscale initialization and shared large-graph refinement."""
 
 from __future__ import annotations
 
@@ -16,6 +16,8 @@ from modeling.large_multiscale_structural import (
 from modeling.v4_supervised_structural import (
     RESCENEV4SupervisedStructuralModel,
 )
+
+WINDOW_BATCH_SIZES = {10: 48, 15: 40, 20: 28}
 
 
 class FrozenMultiscaleKernelInitializer(nn.Module):
@@ -60,7 +62,7 @@ class FrozenMultiscaleKernelInitializer(nn.Module):
         window_batch_size: int,
     ) -> tuple[torch.Tensor, torch.Tensor, list[tuple[int, ...]]]:
         num_nodes = int(x.shape[1])
-        windows, coverage = build_full_coverage_windows(lagged_scores, scale)
+        windows, coverage, _ = build_full_coverage_windows(lagged_scores, scale)
         logit_sum = x.new_zeros(num_nodes * num_nodes)
         kernel = self.kernels[str(scale)]
         for start in range(0, len(windows), window_batch_size):
@@ -99,14 +101,22 @@ class FrozenMultiscaleKernelInitializer(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        window_batch_size: int,
+        window_batch_sizes: dict[int, int],
     ) -> dict[str, Any]:
         if x.ndim != 4 or x.shape[-1] != 1:
             raise ValueError("x must have shape [R, N, T, 1]")
         if int(x.shape[1]) < max(self.scales):
             raise ValueError("graph is smaller than the largest kernel scale")
-        if window_batch_size <= 0:
-            raise ValueError("window_batch_size must be positive")
+        if set(window_batch_sizes) != set(self.scales):
+            raise ValueError(
+                f"window_batch_sizes must contain exactly {self.scales}"
+            )
+        if any(
+            not isinstance(window_batch_sizes[scale], int)
+            or window_batch_sizes[scale] <= 0
+            for scale in self.scales
+        ):
+            raise ValueError("window batch sizes must be positive integers")
 
         with torch.no_grad():
             routing_scores = lagged_correlation(x)
@@ -122,7 +132,7 @@ class FrozenMultiscaleKernelInitializer(nn.Module):
                     x,
                     routing_scores,
                     scale,
-                    window_batch_size,
+                    window_batch_sizes[scale],
                 )
             initial_logits = torch.stack(
                 [scale_logits[scale] for scale in self.scales],
@@ -146,39 +156,124 @@ class FrozenMultiscaleKernelInitializer(nn.Module):
         }
 
 
-class LargeAlternatingRefinement(nn.Module):
-    """Hold and optimize the logits of one large graph."""
+class SharedLargeGraphRefiner(nn.Module):
+    """Node-count-independent, permutation-equivariant pairwise refiner."""
 
-    def __init__(self, initial_logits: torch.Tensor) -> None:
+    def __init__(
+        self,
+        pair_hidden_dim: int = 64,
+        head_hidden_dim: int = 128,
+        dropout: float = 0.0,
+    ) -> None:
         super().__init__()
-        if initial_logits.ndim != 2:
-            raise ValueError("initial_logits must be a square matrix")
-        if initial_logits.shape[0] != initial_logits.shape[1]:
-            raise ValueError("initial_logits must be square")
-        if not bool(torch.isfinite(initial_logits).all()):
-            raise ValueError("initial_logits must be finite")
-        initial_logits = initial_logits.detach().clone()
-        self.register_buffer("initial_graph_logits", initial_logits.clone())
-        self.graph_logits = nn.Parameter(initial_logits)
+        if pair_hidden_dim <= 0 or head_hidden_dim <= 0:
+            raise ValueError("refiner dimensions must be positive")
+        self.pair_hidden_dim = pair_hidden_dim
+        self.head_hidden_dim = head_hidden_dim
+        self.pair_encoder = nn.Sequential(
+            nn.Linear(4, pair_hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(pair_hidden_dim, pair_hidden_dim),
+            nn.GELU(),
+        )
+        self.output_head = nn.Sequential(
+            nn.Linear(pair_hidden_dim * 4, head_hidden_dim),
+            nn.GELU(),
+            nn.Linear(head_hidden_dim, 1),
+        )
 
-    def logits(self, initial: bool = False) -> torch.Tensor:
-        values = self.initial_graph_logits if initial else self.graph_logits
-        values = 0.5 * (values + values.transpose(0, 1))
-        diagonal = torch.eye(
-            int(values.shape[0]),
-            dtype=torch.bool,
-            device=values.device,
-        )
-        return values.masked_fill(diagonal, 0.0)
+    def forward(
+        self,
+        z10: torch.Tensor,
+        z15: torch.Tensor,
+        z20: torch.Tensor,
+        lagged_correlation: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        inputs = (z10, z15, z20, lagged_correlation)
+        if any(value.ndim != 2 for value in inputs):
+            raise ValueError("refiner inputs must be square [N, N] matrices")
+        shape = z10.shape
+        if shape[0] != shape[1] or any(value.shape != shape for value in inputs):
+            raise ValueError("refiner inputs must have matching square shapes")
+        if not all(bool(torch.isfinite(value).all()) for value in inputs):
+            raise ValueError("refiner inputs must be finite")
 
-    def forward(self, initial: bool = False) -> torch.Tensor:
-        adjacency = torch.sigmoid(
-            self.initial_graph_logits if initial else self.graph_logits
+        pair_features = torch.stack(inputs, dim=-1)
+        pair_embeddings = self.pair_encoder(pair_features)
+        row_context = pair_embeddings.mean(dim=1, keepdim=True)
+        column_context = pair_embeddings.mean(dim=0, keepdim=True)
+        global_context = pair_embeddings.mean(dim=(0, 1), keepdim=True)
+        num_nodes = int(shape[0])
+        head_features = torch.cat(
+            (
+                pair_embeddings,
+                row_context.expand(-1, num_nodes, -1),
+                column_context.expand(num_nodes, -1, -1),
+                global_context.expand(num_nodes, num_nodes, -1),
+            ),
+            dim=-1,
         )
-        adjacency = 0.5 * (adjacency + adjacency.transpose(0, 1))
-        diagonal = torch.eye(
-            int(adjacency.shape[0]),
-            dtype=torch.bool,
-            device=adjacency.device,
+        refined_logits = self.output_head(head_features).squeeze(-1)
+        refined_logits = 0.5 * (refined_logits + refined_logits.transpose(0, 1))
+        diagonal = torch.eye(num_nodes, dtype=torch.bool, device=refined_logits.device)
+        refined_logits = refined_logits.masked_fill(diagonal, 0.0)
+        refined_adjacency = torch.sigmoid(refined_logits).masked_fill(diagonal, 0.0)
+        return {"logits": refined_logits, "adjacency": refined_adjacency}
+
+
+class SharedOneLayerGCN(nn.Module):
+    """One standard dense GCN layer for next-step dynamics prediction.
+
+    Given the TCN node features and the soft adjacency matrix, it adds an
+    identity self loop, applies the standard symmetric degree
+    normalization
+
+        A_norm = D^{-1/2} (A + I) D^{-1/2},
+
+    performs a single neighbor aggregation, and maps the aggregated TCN
+    node features with one trainable linear map (with bias) directly to
+    per-node next-step prediction logits. The adjacency multiplication
+    direction matches the dense GIN it replaces (no transposition), the
+    output shape and call interface match the original decoder, and the
+    output is logits (no sigmoid is applied inside).
+    """
+
+    def __init__(self, hidden_dim: int = 128) -> None:
+        super().__init__()
+        if hidden_dim <= 0:
+            raise ValueError("hidden_dim must be positive")
+        self.hidden_dim = hidden_dim
+        self.linear = nn.Linear(hidden_dim, 1)
+
+    def forward(
+        self,
+        temporal_hidden: torch.Tensor,
+        soft_adjacency: torch.Tensor,
+    ) -> torch.Tensor:
+        """Predict next-state logits [R, T-1, N] from [R, N, T, D]."""
+        if temporal_hidden.ndim != 4:
+            raise ValueError("temporal_hidden must have shape [R, N, T, D]")
+        _, num_nodes, time_steps, hidden_dim = temporal_hidden.shape
+        if hidden_dim != self.hidden_dim:
+            raise ValueError("temporal hidden dimension does not match GCN")
+        if soft_adjacency.shape != (num_nodes, num_nodes):
+            raise ValueError("soft_adjacency shape does not match node count")
+        identity = torch.eye(
+            num_nodes,
+            dtype=soft_adjacency.dtype,
+            device=soft_adjacency.device,
         )
-        return adjacency.masked_fill(diagonal, 0.0)
+        adjacency = soft_adjacency + identity
+        degree = adjacency.sum(dim=1)
+        degree_inv_sqrt = degree.pow(-0.5)
+        normalized = (
+            degree_inv_sqrt[:, None] * adjacency * degree_inv_sqrt[None, :]
+        )
+        prev_hidden = temporal_hidden[:, :, :-1, :].permute(0, 2, 1, 3)
+        aggregated = torch.einsum(
+            "ij,...jd->...id",
+            normalized,
+            prev_hidden,
+        )
+        return self.linear(aggregated).squeeze(-1)
