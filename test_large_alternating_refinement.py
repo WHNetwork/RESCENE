@@ -1,4 +1,4 @@
-"""Blind test_n100 evaluation for the trained large alternating refiner."""
+"""Blind N500 and N100 evaluation for the trained large alternating refiner."""
 
 from __future__ import annotations
 
@@ -38,15 +38,26 @@ from modeling.large_alternating_refinement import (  # noqa: E402
 
 SEED = 30042
 DATA_ROOT = PROJECT_ROOT / "data_generation/data_generation/data/v3_large_source"
-CHECKPOINT = PROJECT_ROOT / "runs/large_alternating_refinement/best_dynamics.pt"
+CHECKPOINT = PROJECT_ROOT / "runs/large_alternating_refinement_degree_calibrated_feedback/best_dynamics.pt"
 INITIALIZATION_CACHE_ROOT = PROJECT_ROOT / "runs/large_alternating_refinement/initialization_cache"
-OUTPUT_DIR = PROJECT_ROOT / "runs/large_alternating_refinement/test_n100"
-SPLIT = "test_n100"
 DEVICE = "cuda:3"
-SOURCE_NUM_NODES_FILTER = 100
 INITIALIZER_OBSERVATION_BUDGET = 1000
 DYNAMICS_OBSERVATION_BUDGET = 1000
 SCALES = (10, 15, 20)
+TEST_CONFIGS = (
+    {
+        "name": "N500",
+        "split": "test_iid",
+        "source_num_nodes_filter": 500,
+        "output_dir": PROJECT_ROOT / "runs/large_alternating_refinement_degree_calibrated_feedback/test_iid",
+    },
+    {
+        "name": "N100",
+        "split": "test_n100",
+        "source_num_nodes_filter": 100,
+        "output_dir": PROJECT_ROOT / "runs/large_alternating_refinement_degree_calibrated_feedback/test_n100",
+    },
+)
 
 KERNEL_CHECKPOINT = PROJECT_ROOT / "runs/v4_supervised_structural_obs1000_mean/best.pt"
 KERNEL_MODEL_VERSION = "v4_node_time_mean_obs1000"
@@ -54,11 +65,6 @@ WINDOW_BATCH_SIZES = {10: 48, 15: 40, 20: 28}
 SELECTED_SUPPORT_ROLLOUTS = 100
 NUM_STEPS_PER_ROLLOUT = 10
 THRESHOLD_SOURCE = "validation_macro_refined_best_threshold"
-CACHE_ERROR = (
-    "Existing test_n100 initializer cache is incompatible with the current "
-    "experiment. Delete only runs/large_alternating_refinement/"
-    "initialization_cache/test_n100 and run again."
-)
 METRIC_FIELDS = (
     "average_precision",
     "pr_auc",
@@ -76,6 +82,13 @@ PER_SAMPLE_FIELDS = (
     "num_nodes",
     "graph_family",
     "dynamics_loss",
+    "alpha",
+    "delta_log_degree",
+    "degree_scale",
+    "initial_mean_soft_degree",
+    "target_mean_soft_degree",
+    "refined_mean_soft_degree",
+    "calibration_bias",
     "selected_threshold",
     "threshold_source",
     *(f"initial_{field}" for field in METRIC_FIELDS),
@@ -131,7 +144,11 @@ def _load_cache(dataset: LargeGraphDynamicsDataset, sample_index: int) -> dict[s
         ):
             raise ValueError
     except Exception as error:
-        raise RuntimeError(CACHE_ERROR) from error
+        raise RuntimeError(
+            f"Existing {dataset.split} initializer cache is incompatible with the current "
+            "experiment. Delete only runs/large_alternating_refinement/"
+            f"initialization_cache/{dataset.split} and run again."
+        ) from error
     return {key: loaded[key] for key in tensor_fields}
 
 
@@ -193,6 +210,20 @@ def _summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "sample_count": len(rows),
         "dynamics_loss": float(np.mean([row["dynamics_loss"] for row in rows])),
+        "mean_alpha": float(np.mean([row["alpha"] for row in rows])),
+        "std_alpha": float(np.std([row["alpha"] for row in rows])),
+        "mean_delta_log_degree": float(np.mean([row["delta_log_degree"] for row in rows])),
+        "std_delta_log_degree": float(np.std([row["delta_log_degree"] for row in rows])),
+        "mean_degree_scale": float(np.mean([row["degree_scale"] for row in rows])),
+        "std_degree_scale": float(np.std([row["degree_scale"] for row in rows])),
+        "mean_initial_soft_degree": float(np.mean([row["initial_mean_soft_degree"] for row in rows])),
+        "std_initial_soft_degree": float(np.std([row["initial_mean_soft_degree"] for row in rows])),
+        "mean_target_soft_degree": float(np.mean([row["target_mean_soft_degree"] for row in rows])),
+        "std_target_soft_degree": float(np.std([row["target_mean_soft_degree"] for row in rows])),
+        "mean_refined_soft_degree": float(np.mean([row["refined_mean_soft_degree"] for row in rows])),
+        "std_refined_soft_degree": float(np.std([row["refined_mean_soft_degree"] for row in rows])),
+        "mean_calibration_bias": float(np.mean([row["calibration_bias"] for row in rows])),
+        "std_calibration_bias": float(np.std([row["calibration_bias"] for row in rows])),
         "initial": _mean_metrics(rows, "initial"),
         "refined": _mean_metrics(rows, "refined"),
     }
@@ -208,6 +239,186 @@ def _grouped(rows: list[dict[str, Any]], field: str) -> dict[str, Any]:
 def _write_json(path: Path, value: Any) -> None:
     with path.open("w", encoding="utf-8") as handle:
         json.dump(value, handle, indent=2, ensure_ascii=False, allow_nan=False)
+
+
+def evaluate_test_config(
+    test_config: dict[str, Any],
+    checkpoint: dict[str, Any],
+    refiner: SharedLargeGraphRefiner,
+    dynamics_tcn: SharedDynamicsTCN,
+    one_layer_gcn: SharedOneLayerGCN,
+    initializer: FrozenMultiscaleKernelInitializer,
+    device: torch.device,
+    selected_threshold: float,
+) -> dict[str, Any]:
+    name = test_config["name"]
+    split = test_config["split"]
+    source_num_nodes_filter = test_config["source_num_nodes_filter"]
+    output_dir = test_config["output_dir"]
+    print(f"===== Source N={source_num_nodes_filter} =====")
+
+    dataset = LargeGraphDynamicsDataset(
+        split=split,
+        data_root=DATA_ROOT,
+        observation_budget=INITIALIZER_OBSERVATION_BUDGET,
+        query_observation_budget=DYNAMICS_OBSERVATION_BUDGET,
+        randomize_rollouts=False,
+        sampling_seed=SEED,
+        include_adjacency=True,
+        source_num_nodes_filter=source_num_nodes_filter,
+    )
+    if dataset.selected_support_rollouts != SELECTED_SUPPORT_ROLLOUTS:
+        raise ValueError("initializer requires exactly 100 support rollouts")
+    if dataset.selected_query_rollouts != SELECTED_SUPPORT_ROLLOUTS:
+        raise ValueError("dynamics evaluation requires exactly 100 query rollouts")
+    if dataset.num_steps_per_rollout != NUM_STEPS_PER_ROLLOUT:
+        raise ValueError("current experiment requires 10 transitions per rollout")
+
+    rows: list[dict[str, Any]] = []
+    with torch.no_grad():
+        for sample_index in tqdm(range(len(dataset)), desc=f"Test {name}", ncols=120):
+            sample = dataset[sample_index]
+            cached = _get_initialization(dataset, sample_index, sample, initializer, device)
+            values = {key: value.to(device) for key, value in cached.items()}
+
+            initial_adjacency = torch.sigmoid(values["initial_logits"])
+            initial_adjacency.fill_diagonal_(0.0)
+            refined_output = refiner(
+                values["z10"],
+                values["z15"],
+                values["z20"],
+                values["lagged_correlation"],
+            )
+            refined_adjacency = refined_output["adjacency"]
+            alpha = float(refined_output["alpha"].item())
+            delta_log_degree = float(refined_output["delta_log_degree"].item())
+            degree_scale = float(refined_output["degree_scale"].item())
+            initial_mean_soft_degree = float(refined_output["initial_mean_soft_degree"].item())
+            target_mean_soft_degree = float(refined_output["target_mean_soft_degree"].item())
+            refined_mean_soft_degree = float(refined_output["refined_mean_soft_degree"].item())
+            calibration_bias = float(refined_output["calibration_bias"].item())
+            query_x = sample["query_x"].to(device)
+            temporal_hidden = dynamics_tcn(query_x)
+            dynamics_logits = one_layer_gcn(temporal_hidden, refined_adjacency)
+            dynamics_loss = dynamics_prediction_loss(dynamics_logits, query_x)
+            truth = sample["adjacency"].to(device)
+            initial_metrics = _structural_metrics(initial_adjacency, truth, selected_threshold)
+            refined_metrics = _structural_metrics(refined_adjacency, truth, selected_threshold)
+
+            rows.append(
+                {
+                    "sample_index": sample["sample_index"],
+                    "relative_path": sample["relative_path"],
+                    "dynamics": sample["dynamics"],
+                    "source_num_nodes": sample["source_num_nodes"],
+                    "num_nodes": sample["num_nodes"],
+                    "graph_family": sample["graph_family"],
+                    "dynamics_loss": float(dynamics_loss.item()),
+                    "alpha": alpha,
+                    "delta_log_degree": delta_log_degree,
+                    "degree_scale": degree_scale,
+                    "initial_mean_soft_degree": initial_mean_soft_degree,
+                    "target_mean_soft_degree": target_mean_soft_degree,
+                    "refined_mean_soft_degree": refined_mean_soft_degree,
+                    "calibration_bias": calibration_bias,
+                    "selected_threshold": selected_threshold,
+                    "threshold_source": THRESHOLD_SOURCE,
+                    **{f"initial_{key}": value for key, value in initial_metrics.items()},
+                    **{f"refined_{key}": value for key, value in refined_metrics.items()},
+                }
+            )
+
+    overall = _summary(rows)
+    by_dynamics = _grouped(rows, "dynamics")
+    summary = {
+        "checkpoint": str(CHECKPOINT.resolve()),
+        "checkpoint_epoch": int(checkpoint["epoch"]),
+        "split": split,
+        "sample_count": len(rows),
+        "source_num_nodes_filter": source_num_nodes_filter,
+        "selected_threshold": selected_threshold,
+        "threshold_source": THRESHOLD_SOURCE,
+        "macro_initial": overall["initial"],
+        "macro_refined": overall["refined"],
+        "macro_dynamics_loss": overall["dynamics_loss"],
+        "mean_alpha": overall["mean_alpha"],
+        "std_alpha": overall["std_alpha"],
+        "mean_delta_log_degree": overall["mean_delta_log_degree"],
+        "std_delta_log_degree": overall["std_delta_log_degree"],
+        "mean_degree_scale": overall["mean_degree_scale"],
+        "std_degree_scale": overall["std_degree_scale"],
+        "mean_initial_soft_degree": overall["mean_initial_soft_degree"],
+        "std_initial_soft_degree": overall["std_initial_soft_degree"],
+        "mean_target_soft_degree": overall["mean_target_soft_degree"],
+        "std_target_soft_degree": overall["std_target_soft_degree"],
+        "mean_refined_soft_degree": overall["mean_refined_soft_degree"],
+        "std_refined_soft_degree": overall["std_refined_soft_degree"],
+        "mean_calibration_bias": overall["mean_calibration_bias"],
+        "std_calibration_bias": overall["std_calibration_bias"],
+        "by_dynamics": by_dynamics,
+        "by_graph_family": _grouped(rows, "graph_family"),
+    }
+    output_configuration = {
+        "seed": SEED,
+        "data_root": str(DATA_ROOT.resolve()),
+        "checkpoint": str(CHECKPOINT.resolve()),
+        "checkpoint_epoch": int(checkpoint["epoch"]),
+        "initialization_cache_root": str(INITIALIZATION_CACHE_ROOT.resolve()),
+        "kernel_checkpoint": str(KERNEL_CHECKPOINT.resolve()),
+        "kernel_model_version": KERNEL_MODEL_VERSION,
+        "kernel_scales": list(SCALES),
+        "window_batch_sizes": {str(scale): size for scale, size in WINDOW_BATCH_SIZES.items()},
+        "output_dir": str(output_dir.resolve()),
+        "split": split,
+        "device": DEVICE,
+        "source_num_nodes_filter": source_num_nodes_filter,
+        "initializer_observation_budget": INITIALIZER_OBSERVATION_BUDGET,
+        "dynamics_observation_budget": DYNAMICS_OBSERVATION_BUDGET,
+        "initializer_trajectory_pool": "support",
+        "dynamics_trajectory_pool": "query",
+        "support_query_disjoint": True,
+        "selected_threshold": selected_threshold,
+        "threshold_source": THRESHOLD_SOURCE,
+    }
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    _write_json(output_dir / "config.json", output_configuration)
+    with (output_dir / "per_sample.csv").open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=PER_SAMPLE_FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+    _write_json(output_dir / "summary.json", summary)
+
+    print(f"Test {name} completed")
+    print(f"Samples = {summary['sample_count']}")
+    print(f"Validation-selected threshold = {selected_threshold:.6f}")
+    print(f"Initial Macro AP = {summary['macro_initial']['average_precision']:.6f}")
+    print(f"Refined Macro AP = {summary['macro_refined']['average_precision']:.6f}")
+    print(f"Initial Macro PR-AUC = {summary['macro_initial']['pr_auc']:.6f}")
+    print(f"Refined Macro PR-AUC = {summary['macro_refined']['pr_auc']:.6f}")
+    print(f"Initial Macro ROC-AUC = {summary['macro_initial']['roc_auc']:.6f}")
+    print(f"Refined Macro ROC-AUC = {summary['macro_refined']['roc_auc']:.6f}")
+    print(f"Initial Macro F1 = {summary['macro_initial']['f1']:.6f}")
+    print(f"Refined Macro F1 = {summary['macro_refined']['f1']:.6f}")
+    print(f"Mean alpha = {summary['mean_alpha']:.6f}")
+    print(f"Mean initial soft degree = {summary['mean_initial_soft_degree']:.6f}")
+    print(f"Mean target soft degree = {summary['mean_target_soft_degree']:.6f}")
+    print(f"Mean refined soft degree = {summary['mean_refined_soft_degree']:.6f}")
+    print(f"Mean degree scale = {summary['mean_degree_scale']:.6f}")
+    print(f"Mean calibration bias = {summary['mean_calibration_bias']:.6f}")
+    titles = {"threshold": "Threshold", "voter": "Voter", "sis": "SIS", "ising": "Ising"}
+    for dynamics in DYNAMICS_FIELDS:
+        group = by_dynamics[dynamics]
+        print(
+            f"{titles[dynamics]} | "
+            f"Initial AP={group['initial']['average_precision']:.6f} | "
+            f"Refined AP={group['refined']['average_precision']:.6f} | "
+            f"Initial density={group['initial']['predicted_density']:.6f} | "
+            f"Refined density={group['refined']['predicted_density']:.6f} | "
+            f"alpha={group['mean_alpha']:.6f} | degree_scale={group['mean_degree_scale']:.6f} | "
+            f"bias={group['mean_calibration_bias']:.6f}"
+        )
+    return summary
 
 
 def main() -> None:
@@ -256,132 +467,33 @@ def main() -> None:
     ).to(device)
     initializer.eval()
 
-    dataset = LargeGraphDynamicsDataset(
-        split=SPLIT,
-        data_root=DATA_ROOT,
-        observation_budget=INITIALIZER_OBSERVATION_BUDGET,
-        query_observation_budget=DYNAMICS_OBSERVATION_BUDGET,
-        randomize_rollouts=False,
-        sampling_seed=SEED,
-        include_adjacency=True,
-        source_num_nodes_filter=SOURCE_NUM_NODES_FILTER,
-    )
-    if dataset.selected_support_rollouts != SELECTED_SUPPORT_ROLLOUTS:
-        raise ValueError("initializer requires exactly 100 support rollouts")
-    if dataset.selected_query_rollouts != SELECTED_SUPPORT_ROLLOUTS:
-        raise ValueError("dynamics evaluation requires exactly 100 query rollouts")
-    if dataset.num_steps_per_rollout != NUM_STEPS_PER_ROLLOUT:
-        raise ValueError("current experiment requires 10 transitions per rollout")
-
-    rows: list[dict[str, Any]] = []
-    with torch.no_grad():
-        for sample_index in tqdm(range(len(dataset)), desc="Test N100", ncols=120):
-            sample = dataset[sample_index]
-            cached = _get_initialization(dataset, sample_index, sample, initializer, device)
-            values = {key: value.to(device) for key, value in cached.items()}
-
-            initial_adjacency = torch.sigmoid(values["initial_logits"])
-            initial_adjacency.fill_diagonal_(0.0)
-            refined_output = refiner(
-                values["z10"],
-                values["z15"],
-                values["z20"],
-                values["lagged_correlation"],
-            )
-            refined_adjacency = refined_output["adjacency"]
-            query_x = sample["query_x"].to(device)
-            temporal_hidden = dynamics_tcn(query_x)
-            dynamics_logits = one_layer_gcn(temporal_hidden, refined_adjacency)
-            dynamics_loss = dynamics_prediction_loss(dynamics_logits, query_x)
-            truth = sample["adjacency"].to(device)
-            initial_metrics = _structural_metrics(initial_adjacency, truth, SELECTED_THRESHOLD)
-            refined_metrics = _structural_metrics(refined_adjacency, truth, SELECTED_THRESHOLD)
-
-            rows.append(
-                {
-                    "sample_index": sample["sample_index"],
-                    "relative_path": sample["relative_path"],
-                    "dynamics": sample["dynamics"],
-                    "source_num_nodes": sample["source_num_nodes"],
-                    "num_nodes": sample["num_nodes"],
-                    "graph_family": sample["graph_family"],
-                    "dynamics_loss": float(dynamics_loss.item()),
-                    "selected_threshold": SELECTED_THRESHOLD,
-                    "threshold_source": THRESHOLD_SOURCE,
-                    **{f"initial_{key}": value for key, value in initial_metrics.items()},
-                    **{f"refined_{key}": value for key, value in refined_metrics.items()},
-                }
-            )
-
-    overall = _summary(rows)
-    by_dynamics = _grouped(rows, "dynamics")
-    summary = {
-        "checkpoint": str(CHECKPOINT.resolve()),
-        "checkpoint_epoch": int(checkpoint["epoch"]),
-        "split": SPLIT,
-        "sample_count": len(rows),
-        "source_num_nodes_filter": SOURCE_NUM_NODES_FILTER,
-        "selected_threshold": SELECTED_THRESHOLD,
-        "threshold_source": THRESHOLD_SOURCE,
-        "macro_initial": overall["initial"],
-        "macro_refined": overall["refined"],
-        "macro_dynamics_loss": overall["dynamics_loss"],
-        "by_dynamics": by_dynamics,
-        "by_graph_family": _grouped(rows, "graph_family"),
-    }
-    output_configuration = {
-        "seed": SEED,
-        "data_root": str(DATA_ROOT.resolve()),
-        "checkpoint": str(CHECKPOINT.resolve()),
-        "checkpoint_epoch": int(checkpoint["epoch"]),
-        "initialization_cache_root": str(INITIALIZATION_CACHE_ROOT.resolve()),
-        "kernel_checkpoint": str(KERNEL_CHECKPOINT.resolve()),
-        "kernel_model_version": KERNEL_MODEL_VERSION,
-        "kernel_scales": list(SCALES),
-        "window_batch_sizes": {str(scale): size for scale, size in WINDOW_BATCH_SIZES.items()},
-        "output_dir": str(OUTPUT_DIR.resolve()),
-        "split": SPLIT,
-        "device": DEVICE,
-        "source_num_nodes_filter": SOURCE_NUM_NODES_FILTER,
-        "initializer_observation_budget": INITIALIZER_OBSERVATION_BUDGET,
-        "dynamics_observation_budget": DYNAMICS_OBSERVATION_BUDGET,
-        "initializer_trajectory_pool": "support",
-        "dynamics_trajectory_pool": "query",
-        "support_query_disjoint": True,
-        "selected_threshold": SELECTED_THRESHOLD,
-        "threshold_source": THRESHOLD_SOURCE,
-    }
-
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    _write_json(OUTPUT_DIR / "config.json", output_configuration)
-    with (OUTPUT_DIR / "per_sample.csv").open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=PER_SAMPLE_FIELDS)
-        writer.writeheader()
-        writer.writerows(rows)
-    _write_json(OUTPUT_DIR / "summary.json", summary)
-
-    print("Test N100 completed")
-    print(f"Samples = {summary['sample_count']}")
-    print(f"Validation-selected threshold = {SELECTED_THRESHOLD:.6f}")
-    print(f"Initial Macro AP = {summary['macro_initial']['average_precision']:.6f}")
-    print(f"Refined Macro AP = {summary['macro_refined']['average_precision']:.6f}")
-    print(f"Initial Macro PR-AUC = {summary['macro_initial']['pr_auc']:.6f}")
-    print(f"Refined Macro PR-AUC = {summary['macro_refined']['pr_auc']:.6f}")
-    print(f"Initial Macro ROC-AUC = {summary['macro_initial']['roc_auc']:.6f}")
-    print(f"Refined Macro ROC-AUC = {summary['macro_refined']['roc_auc']:.6f}")
-    print(f"Initial Macro F1 = {summary['macro_initial']['f1']:.6f}")
-    print(f"Refined Macro F1 = {summary['macro_refined']['f1']:.6f}")
-    titles = {"threshold": "Threshold", "voter": "Voter", "sis": "SIS", "ising": "Ising"}
-    for dynamics in DYNAMICS_FIELDS:
-        group = by_dynamics[dynamics]
-        print(
-            f"{titles[dynamics]} | "
-            f"Initial AP={group['initial']['average_precision']:.6f} | "
-            f"Refined AP={group['refined']['average_precision']:.6f} | "
-            f"Initial density={group['initial']['predicted_density']:.6f} | "
-            f"Refined density={group['refined']['predicted_density']:.6f}"
+    summaries: dict[str, dict[str, Any]] = {}
+    for test_config in TEST_CONFIGS:
+        summaries[test_config["name"]] = evaluate_test_config(
+            test_config,
+            checkpoint,
+            refiner,
+            dynamics_tcn,
+            one_layer_gcn,
+            initializer,
+            device,
+            SELECTED_THRESHOLD,
         )
 
+    for name in ("N500", "N100"):
+        summary = summaries[name]
+        print(
+            f"{name} | "
+            f"Initial AP={summary['macro_initial']['average_precision']:.6f} | "
+            f"Refined AP={summary['macro_refined']['average_precision']:.6f} | "
+            f"Initial F1={summary['macro_initial']['f1']:.6f} | "
+            f"Refined F1={summary['macro_refined']['f1']:.6f} | "
+            f"k0={summary['mean_initial_soft_degree']:.6f} | "
+            f"target_k={summary['mean_target_soft_degree']:.6f} | "
+            f"refined_k={summary['mean_refined_soft_degree']:.6f} | "
+            f"degree_scale={summary['mean_degree_scale']:.6f} | "
+            f"bias={summary['mean_calibration_bias']:.6f}"
+        )
 
 if __name__ == "__main__":
     main()

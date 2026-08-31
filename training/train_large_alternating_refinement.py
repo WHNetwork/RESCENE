@@ -27,8 +27,8 @@ from modeling.large_alternating_refinement import FrozenMultiscaleKernelInitiali
 SEED = 42
 DATA_ROOT = PROJECT_ROOT / "data_generation/data_generation/data/v3_large_source"
 KERNEL_CHECKPOINT = PROJECT_ROOT / "runs/v4_supervised_structural_obs1000_mean/best.pt"
-OUTPUT_DIR = PROJECT_ROOT / "runs/large_alternating_refinement"
-INITIALIZATION_CACHE_ROOT = OUTPUT_DIR / "initialization_cache"
+OUTPUT_DIR = PROJECT_ROOT / "runs/large_alternating_refinement_degree_calibrated_feedback"
+INITIALIZATION_CACHE_ROOT = PROJECT_ROOT / "runs/large_alternating_refinement/initialization_cache"
 DEVICE = "cuda:3"
 SCALES = (10, 15, 20)
 SOURCE_NUM_NODES_FILTER = 500
@@ -36,9 +36,9 @@ INITIALIZER_OBSERVATION_BUDGET = 1000
 DYNAMICS_OBSERVATION_BUDGET = 1000
 SELECTED_ROLLOUTS = 100
 NUM_STEPS_PER_ROLLOUT = 10
-WARMUP_STEPS = 200
-CYCLES = 20
-REFINER_STEPS = 10
+WARMUP_STEPS = 400
+CYCLES = 40
+REFINER_STEPS = 50
 DYNAMICS_STEPS = 50
 LR_REFINER = 1.0e-3
 LR_DYNAMICS = 1.0e-3
@@ -48,7 +48,10 @@ DYNAMICS_TCN_CONFIG = {"input_dim": 1, "hidden_dim": 128, "tcn_layers": 2, "drop
 DENSE_GCN_CONFIG = {"hidden_dim": 128}
 REFINER_CONFIG = {"pair_hidden_dim": 64, "head_hidden_dim": 128, "dropout": 0.0}
 VALIDATION_HISTORY_FIELDS = (
-    "validation_dynamics_loss", "validation_initial_average_precision", "validation_refined_average_precision",
+    "validation_dynamics_loss", "validation_mean_alpha", "validation_mean_degree_scale",
+    "validation_mean_initial_soft_degree", "validation_mean_target_soft_degree",
+    "validation_mean_refined_soft_degree", "validation_mean_calibration_bias",
+    "validation_initial_average_precision", "validation_refined_average_precision",
     "validation_initial_roc_auc", "validation_refined_roc_auc", "validation_initial_pr_auc",
     "validation_refined_pr_auc",
     "validation_initial_best_f1", "validation_refined_best_f1", "validation_initial_best_jaccard",
@@ -303,9 +306,18 @@ def evaluate(refiner: SharedLargeGraphRefiner, tcn: SharedDynamicsTCN, gcn: Shar
     with torch.no_grad():
         initial = torch.sigmoid(values["initial_logits"]);
         initial.fill_diagonal_(0.0)
-        refined = _refine(refiner, values)["adjacency"]
+        refined_output = _refine(refiner, values)
+        refined = refined_output["adjacency"]
         loss = dynamics_prediction_loss(gcn(tcn(query_x), refined), query_x)
-    return {"dynamics_loss": float(loss.item()), "initial": _structural_metrics(initial, truth),
+    return {"dynamics_loss": float(loss.item()),
+            "alpha": float(refined_output["alpha"].item()),
+            "delta_log_degree": float(refined_output["delta_log_degree"].item()),
+            "degree_scale": float(refined_output["degree_scale"].item()),
+            "initial_mean_soft_degree": float(refined_output["initial_mean_soft_degree"].item()),
+            "target_mean_soft_degree": float(refined_output["target_mean_soft_degree"].item()),
+            "refined_mean_soft_degree": float(refined_output["refined_mean_soft_degree"].item()),
+            "calibration_bias": float(refined_output["calibration_bias"].item()),
+            "initial": _structural_metrics(initial, truth),
             "refined": _structural_metrics(refined, truth)}
 
 
@@ -319,6 +331,20 @@ def _aggregate(records: list[dict[str, Any]]) -> dict[str, Any]:
 
     return {"sample_count": len(records),
             "dynamics_loss": float(np.mean([record["dynamics_loss"] for record in records])),
+            "mean_alpha": float(np.mean([record["alpha"] for record in records])),
+            "std_alpha": float(np.std([record["alpha"] for record in records])),
+            "mean_delta_log_degree": float(np.mean([record["delta_log_degree"] for record in records])),
+            "std_delta_log_degree": float(np.std([record["delta_log_degree"] for record in records])),
+            "mean_degree_scale": float(np.mean([record["degree_scale"] for record in records])),
+            "std_degree_scale": float(np.std([record["degree_scale"] for record in records])),
+            "mean_initial_soft_degree": float(np.mean([record["initial_mean_soft_degree"] for record in records])),
+            "std_initial_soft_degree": float(np.std([record["initial_mean_soft_degree"] for record in records])),
+            "mean_target_soft_degree": float(np.mean([record["target_mean_soft_degree"] for record in records])),
+            "std_target_soft_degree": float(np.std([record["target_mean_soft_degree"] for record in records])),
+            "mean_refined_soft_degree": float(np.mean([record["refined_mean_soft_degree"] for record in records])),
+            "std_refined_soft_degree": float(np.std([record["refined_mean_soft_degree"] for record in records])),
+            "mean_calibration_bias": float(np.mean([record["calibration_bias"] for record in records])),
+            "std_calibration_bias": float(np.std([record["calibration_bias"] for record in records])),
             "initial": average("initial"), "refined": average("refined")}
 
 
@@ -360,12 +386,15 @@ def validate(*, refiner: SharedLargeGraphRefiner, tcn: SharedDynamicsTCN, gcn: S
     tcn.eval();
     gcn.eval();
     per_dynamics: dict[str, dict[str, Any]] = {}
+    all_records: list[dict[str, Any]] = []
     for dynamics in DYNAMICS_FIELDS:
         records = [evaluate(refiner, tcn, gcn,
                             _load_initialization(dataset, index, cache_root),
                             dataset[index], device) for index in
                    _filter_sample_indices(dataset, dynamics)]
-        if records: per_dynamics[dynamics] = _aggregate(records)
+        if records:
+            per_dynamics[dynamics] = _aggregate(records)
+            all_records.extend(records)
     if not per_dynamics: return None
     records = list(per_dynamics.values())
 
@@ -376,6 +405,20 @@ def validate(*, refiner: SharedLargeGraphRefiner, tcn: SharedDynamicsTCN, gcn: S
 
     return {"per_dynamics": per_dynamics,
             "macro_mean": {"dynamics_loss": float(np.mean([record["dynamics_loss"] for record in records])),
+                           "mean_alpha": float(np.mean([record["alpha"] for record in all_records])),
+                           "std_alpha": float(np.std([record["alpha"] for record in all_records])),
+                           "mean_delta_log_degree": float(np.mean([record["delta_log_degree"] for record in all_records])),
+                           "std_delta_log_degree": float(np.std([record["delta_log_degree"] for record in all_records])),
+                           "mean_degree_scale": float(np.mean([record["degree_scale"] for record in all_records])),
+                           "std_degree_scale": float(np.std([record["degree_scale"] for record in all_records])),
+                           "mean_initial_soft_degree": float(np.mean([record["initial_mean_soft_degree"] for record in all_records])),
+                           "std_initial_soft_degree": float(np.std([record["initial_mean_soft_degree"] for record in all_records])),
+                           "mean_target_soft_degree": float(np.mean([record["target_mean_soft_degree"] for record in all_records])),
+                           "std_target_soft_degree": float(np.std([record["target_mean_soft_degree"] for record in all_records])),
+                           "mean_refined_soft_degree": float(np.mean([record["refined_mean_soft_degree"] for record in all_records])),
+                           "std_refined_soft_degree": float(np.std([record["refined_mean_soft_degree"] for record in all_records])),
+                           "mean_calibration_bias": float(np.mean([record["calibration_bias"] for record in all_records])),
+                           "std_calibration_bias": float(np.std([record["calibration_bias"] for record in all_records])),
                            "initial": macro("initial"), "refined": macro("refined")}}
 
 
@@ -383,7 +426,7 @@ def _checkpoint(*, epoch: int, refiner: SharedLargeGraphRefiner, tcn: SharedDyna
                 optimizer_dynamics: torch.optim.Optimizer, optimizer_refiner: torch.optim.Optimizer,
                 kernel_checkpoint: Path, warmup_dynamics_loss: float, dynamics_loss: float, refiner_loss: float,
                 validation: dict[str, Any] | None, configuration: dict[str, Any]) -> dict[str, Any]:
-    return {"model_version": "large_shared_pair_refiner_dynamics_only_v4_kernel", "epoch": epoch,
+    return {"model_version": "large_residual_degree_feedback_calibrated_refiner_dynamics_only_v4_kernel", "epoch": epoch,
             "shared_refiner_state_dict": refiner.state_dict(), "dynamics_tcn_state_dict": tcn.state_dict(),
             "one_layer_gcn_state_dict": gcn.state_dict(),
             "optimizer_dynamics_state_dict": optimizer_dynamics.state_dict(),
@@ -415,6 +458,12 @@ def _history_row(epoch: int, dynamics_steps: int, refiner_steps: int, dynamics_l
         for field in VALIDATION_HISTORY_FIELDS: row[field] = ""
     else:
         row["validation_dynamics_loss"] = macro_mean["dynamics_loss"]
+        row["validation_mean_alpha"] = macro_mean["mean_alpha"]
+        row["validation_mean_degree_scale"] = macro_mean["mean_degree_scale"]
+        row["validation_mean_initial_soft_degree"] = macro_mean["mean_initial_soft_degree"]
+        row["validation_mean_target_soft_degree"] = macro_mean["mean_target_soft_degree"]
+        row["validation_mean_refined_soft_degree"] = macro_mean["mean_refined_soft_degree"]
+        row["validation_mean_calibration_bias"] = macro_mean["mean_calibration_bias"]
         for kind in ("initial", "refined"):
             for metric in ("average_precision", "roc_auc", "pr_auc", "best_f1", "best_jaccard"): row[
                 f"validation_{kind}_{metric}"] = macro_mean[kind][metric]
@@ -452,27 +501,20 @@ def main() -> None:
         if key not in kernel_checkpoint: raise KeyError(f"kernel checkpoint is missing required key: {key}")
     if kernel_checkpoint["model_version"] != "v4_node_time_mean_obs1000": raise ValueError(
         "kernel checkpoint must use model_version 'v4_node_time_mean_obs1000'")
-    initializer = FrozenMultiscaleKernelInitializer(dict(kernel_checkpoint["model_config"]),
-                                                    kernel_checkpoint["model_state_dict"], scales=SCALES).to(device);
-    initializer.eval()
     output_dir = OUTPUT_DIR.resolve();
     output_dir.mkdir(parents=True, exist_ok=True)
     cache_root = INITIALIZATION_CACHE_ROOT.resolve()
     cache_root.mkdir(parents=True, exist_ok=True)
-    train_generated_count, train_reused_count = _precompute_initialization_cache(
-        dataset=train, initializer=initializer, cache_root=cache_root,
-        device=device, description="Precompute train initializer",
-    )
-    validation_generated_count, validation_reused_count = _precompute_initialization_cache(
-        dataset=validation_dataset, initializer=initializer, cache_root=cache_root,
-        device=device, description="Precompute validation initializer",
-    )
+    _validate_initialization_cache(train, cache_root)
+    _validate_initialization_cache(validation_dataset, cache_root)
+    train_generated_count = 0
+    validation_generated_count = 0
+    train_reused_count = len(train)
+    validation_reused_count = len(validation_dataset)
     print(f"train cache generated count: {train_generated_count}")
     print(f"train cache reused count: {train_reused_count}")
     print(f"validation cache generated count: {validation_generated_count}")
     print(f"validation cache reused count: {validation_reused_count}")
-    _validate_initialization_cache(train, cache_root)
-    _validate_initialization_cache(validation_dataset, cache_root)
     print(f"cache root: {cache_root}")
     print(f"initializer observation budget={INITIALIZER_OBSERVATION_BUDGET}")
     print(f"dynamics observation budget={DYNAMICS_OBSERVATION_BUDGET}")
@@ -498,7 +540,7 @@ def main() -> None:
     optimizer_dynamics = torch.optim.AdamW([*tcn.parameters(), *gcn.parameters()], lr=LR_DYNAMICS,
                                            weight_decay=WEIGHT_DECAY)
     optimizer_refiner = torch.optim.AdamW(refiner.parameters(), lr=LR_REFINER, weight_decay=WEIGHT_DECAY)
-    config = {"model_version": "large_shared_pair_refiner_dynamics_only_v4_kernel",
+    config = {"model_version": "large_residual_degree_feedback_calibrated_refiner_dynamics_only_v4_kernel",
               "data_root": str(DATA_ROOT.resolve()), "train_split": "train",
               "source_num_nodes_filter": SOURCE_NUM_NODES_FILTER,
               "train_sample_count": len(train_indices),
@@ -523,6 +565,14 @@ def main() -> None:
               "refiner_steps": REFINER_STEPS, "lr_dynamics": LR_DYNAMICS, "lr_refiner": LR_REFINER,
               "weight_decay": WEIGHT_DECAY, "dynamics_tcn_config": DYNAMICS_TCN_CONFIG, "gcn_config": DENSE_GCN_CONFIG,
               "pair_encoder_dimensions": [4, 64, 64], "pair_head_dimensions": [256, 128, 1],
+              "refiner_type": "residual_learned_mean_degree_feedback_calibration",
+              "refiner_formula": "S=Z0+alpha*DeltaZ; target_k=k0*exp(delta_log_k); Zref=S+b(target_k)",
+              "degree_calibration": "learned_relative_mean_soft_degree",
+              "calibration_solver": "fixed_step_density_error_feedback",
+              "calibration_steps": 32, "calibration_step_size": 4.0,
+              "calibration_features": ["mean soft degree of A0", "std soft degree of A0", "A0 q50", "A0 q75",
+                                       "A0 q90", "A0 q95", "mean(S_lag)", "std(S_lag)"],
+              "alpha_initial": 0.1, "delta_log_degree_initial": 0.0,
               "refiner_config": REFINER_CONFIG, "seed": SEED, "device": str(device)}
     _write_json(output_dir / "config.json", config)
     history: list[dict[str, Any]] = [];
