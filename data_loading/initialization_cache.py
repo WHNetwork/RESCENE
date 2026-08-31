@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +24,20 @@ CACHE_TENSOR_FIELDS = (
     "lagged_correlation",
     "initial_logits",
 )
+
+
+@lru_cache(maxsize=None)
+def _resolved_file_sha256(resolved_path: str) -> str:
+    digest = hashlib.sha256()
+    with Path(resolved_path).open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def file_sha256(path: Path) -> str:
+    """Return a cached SHA256 identity for one resolved checkpoint file."""
+    return _resolved_file_sha256(str(Path(path).resolve()))
 
 
 def initialization_cache_path(
@@ -52,18 +68,38 @@ def initialization_cache_metadata(
     if dataset.num_steps_per_rollout != NUM_STEPS_PER_ROLLOUT:
         raise ValueError("initializer cache requires 10 transitions per rollout")
     sample = dataset.sample_metadata(sample_index)
+    resolved_checkpoint = Path(kernel_checkpoint).resolve()
+    project_root = Path(__file__).resolve().parents[1]
+    try:
+        checkpoint_display_path = resolved_checkpoint.relative_to(
+            project_root
+        ).as_posix()
+    except ValueError:
+        checkpoint_display_path = resolved_checkpoint.name
     return {
         "relative_path": sample["relative_path"],
+        "dataset_version": sample["dataset_version"],
+        "dataset_seed": sample["dataset_seed"],
+        "split": sample["split"],
         "dynamics": sample["dynamics"],
+        "graph_family": sample["graph_family"],
         "source_num_nodes": sample["source_num_nodes"],
         "num_nodes": sample["num_nodes"],
+        "target_mean_degree": sample["target_mean_degree"],
+        "graph_seed": sample["graph_seed"],
+        "permutation_seed": sample["permutation_seed"],
+        "pair_id": sample["pair_id"],
+        "replicate_id": sample["replicate_id"],
+        "dynamics_parameter_seed": sample["dynamics_parameter_seed"],
+        "dynamics_trajectory_seed": sample["dynamics_trajectory_seed"],
         "initializer_trajectory_pool": "support",
         "initializer_observation_budget": INITIALIZER_OBSERVATION_BUDGET,
         "selected_support_rollouts": SELECTED_SUPPORT_ROLLOUTS,
         "num_steps_per_rollout": NUM_STEPS_PER_ROLLOUT,
-        "kernel_checkpoint": str(Path(kernel_checkpoint).resolve()),
         "kernel_model_version": KERNEL_MODEL_VERSION,
         "kernel_scales": list(KERNEL_SCALES),
+        "kernel_checkpoint_sha256": file_sha256(resolved_checkpoint),
+        "kernel_checkpoint_relative_path": checkpoint_display_path,
     }
 
 
@@ -86,7 +122,32 @@ def _validated_tensors(
             raise ValueError(
                 f"initializer cache field {field} contains non-finite values: {path}"
             )
+        if not torch.allclose(
+            value,
+            value.transpose(0, 1),
+            rtol=1.0e-5,
+            atol=1.0e-6,
+        ):
+            raise ValueError(
+                f"initializer cache field {field} is not symmetric: {path}"
+            )
+        if bool((torch.diagonal(value) != 0).any()):
+            raise ValueError(
+                f"initializer cache field {field} diagonal is not zero: {path}"
+            )
         tensors[field] = value.detach().cpu()
+    expected_initial_logits = (
+        tensors["z10"] + tensors["z15"] + tensors["z20"]
+    ) / 3.0
+    if not torch.allclose(
+        tensors["initial_logits"],
+        expected_initial_logits,
+        rtol=1.0e-5,
+        atol=1.0e-6,
+    ):
+        raise ValueError(
+            f"initial_logits is not the mean of z10/z15/z20: {path}"
+        )
     return tensors
 
 

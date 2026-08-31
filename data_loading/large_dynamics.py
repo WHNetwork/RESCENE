@@ -11,10 +11,12 @@ import torch
 from data_loading.structural import (
     DYNAMICS_FIELDS,
     MAX_OBSERVATION_BUDGET,
-    _scalar_int,
     _selected_rollout_count,
     _validate_adjacency,
 )
+
+
+DATASET_VERSION = "large_discrete_v1"
 
 
 def _scalar_string(value: np.ndarray, field: str) -> str:
@@ -25,6 +27,13 @@ def _scalar_string(value: np.ndarray, field: str) -> str:
     if not result:
         raise ValueError(f"{field} must not be empty")
     return result
+
+
+def _scalar_int64(value: np.ndarray, field: str) -> int:
+    scalar = np.asarray(value)
+    if scalar.dtype != np.int64 or scalar.shape != ():
+        raise ValueError(f"{field} must be a scalar int64")
+    return int(scalar.item())
 
 
 def _validate_disjoint_pools(
@@ -38,8 +47,8 @@ def _validate_disjoint_pools(
             raise KeyError(f"missing required NPZ field: {field}")
     support_indices = np.asarray(data[support_key])
     query_indices = np.asarray(data[query_key])
-    if support_indices.dtype.kind not in "iu" or query_indices.dtype.kind not in "iu":
-        raise ValueError("support/query indices must be integer arrays")
+    if support_indices.dtype != np.int64 or query_indices.dtype != np.int64:
+        raise ValueError("support/query indices must be int64 arrays")
     if support_indices.ndim != 1 or query_indices.ndim != 1:
         raise ValueError("support/query indices must be one-dimensional")
     if np.intersect1d(support_indices, query_indices).size:
@@ -61,13 +70,12 @@ def _extract_pool_rollouts(
         if field not in data:
             raise KeyError(f"missing required NPZ field: {field}")
 
-    num_steps = _scalar_int(data["num_steps"], "num_steps")
+    num_steps = _scalar_int64(data["num_steps"], "num_steps")
     selected_rollouts = _selected_rollout_count(observation_budget, num_steps)
     states = np.asarray(data[states_key])
     indices = np.asarray(data[indices_key])
-    if indices.dtype.kind not in "iu" or indices.ndim != 1:
-        raise ValueError(f"{indices_key} must be a one-dimensional integer array")
-    indices = indices.astype(np.int64, copy=False)
+    if indices.dtype != np.int64 or indices.ndim != 1:
+        raise ValueError(f"{indices_key} must be a one-dimensional int64 array")
 
     if dynamics == "voter":
         if states.ndim != 3:
@@ -145,28 +153,97 @@ class LargeDiscreteDynamicsDataset:
         if split not in manifest or not isinstance(manifest[split], list):
             raise KeyError(f"manifest does not contain list split {split!r}")
 
-        graph_records: list[tuple[str, int, int, str]] = []
+        manifest_paths = manifest[split]
+        if len(manifest_paths) != len(set(manifest_paths)):
+            raise ValueError(f"manifest split {split!r} contains duplicate paths")
+        graph_records: list[dict[str, int | str]] = []
         num_steps_values: set[int] = set()
-        for relative_path in manifest[split]:
+        for relative_path in manifest_paths:
             if not isinstance(relative_path, str):
                 raise TypeError("manifest graph paths must be strings")
+            if "\\" in relative_path or Path(relative_path).is_absolute():
+                raise ValueError("manifest graph paths must be relative POSIX paths")
             graph_path = self.data_root / relative_path
             with np.load(graph_path, allow_pickle=False) as data:
                 for field in (
+                    "dataset_version",
+                    "dataset_seed",
+                    "split",
                     "num_nodes",
                     "source_num_nodes",
                     "num_steps",
                     "graph_family",
+                    "target_mean_degree",
+                    "graph_seed",
+                    "permutation_seed",
+                    "pair_id",
+                    "replicate_id",
+                    "threshold_parameter_seed",
+                    "threshold_trajectory_seed",
+                    "voter_parameter_seed",
+                    "voter_trajectory_seed",
+                    "sis_parameter_seed",
+                    "sis_trajectory_seed",
+                    "ising_parameter_seed",
+                    "ising_trajectory_seed",
                 ):
                     if field not in data:
                         raise KeyError(f"missing required NPZ field: {field}")
-                num_nodes = _scalar_int(data["num_nodes"], "num_nodes")
-                source_num_nodes = _scalar_int(
+                dataset_version = _scalar_string(
+                    data["dataset_version"],
+                    "dataset_version",
+                )
+                if dataset_version != DATASET_VERSION:
+                    raise ValueError(
+                        f"dataset_version must be {DATASET_VERSION!r}: {relative_path}"
+                    )
+                stored_split = _scalar_string(data["split"], "split")
+                if stored_split != split:
+                    raise ValueError(f"stored split does not match manifest: {relative_path}")
+                dataset_seed = _scalar_int64(data["dataset_seed"], "dataset_seed")
+                num_nodes = _scalar_int64(data["num_nodes"], "num_nodes")
+                source_num_nodes = _scalar_int64(
                     data["source_num_nodes"],
                     "source_num_nodes",
                 )
-                num_steps = _scalar_int(data["num_steps"], "num_steps")
+                num_steps = _scalar_int64(data["num_steps"], "num_steps")
                 graph_family = _scalar_string(data["graph_family"], "graph_family")
+                base_record: dict[str, int | str] = {
+                    "relative_path": relative_path,
+                    "dataset_version": dataset_version,
+                    "dataset_seed": dataset_seed,
+                    "split": stored_split,
+                    "graph_family": graph_family,
+                    "source_num_nodes": source_num_nodes,
+                    "num_nodes": num_nodes,
+                    "target_mean_degree": _scalar_int64(
+                        data["target_mean_degree"],
+                        "target_mean_degree",
+                    ),
+                    "graph_seed": _scalar_int64(data["graph_seed"], "graph_seed"),
+                    "permutation_seed": _scalar_int64(
+                        data["permutation_seed"],
+                        "permutation_seed",
+                    ),
+                    "pair_id": _scalar_int64(data["pair_id"], "pair_id"),
+                    "replicate_id": _scalar_int64(
+                        data["replicate_id"],
+                        "replicate_id",
+                    ),
+                }
+                seed_metadata = {
+                    dynamics: (
+                        _scalar_int64(
+                            data[f"{dynamics}_parameter_seed"],
+                            f"{dynamics}_parameter_seed",
+                        ),
+                        _scalar_int64(
+                            data[f"{dynamics}_trajectory_seed"],
+                            f"{dynamics}_trajectory_seed",
+                        ),
+                    )
+                    for dynamics in DYNAMICS_FIELDS
+                }
             if source_num_nodes < num_nodes or num_nodes < 2:
                 raise ValueError(
                     f"source_num_nodes must be >= num_nodes >= 2: {relative_path}"
@@ -179,7 +256,17 @@ class LargeDiscreteDynamicsDataset:
             _selected_rollout_count(support_observation_budget, num_steps)
             _selected_rollout_count(query_observation_budget, num_steps)
             graph_records.append(
-                (relative_path, num_nodes, source_num_nodes, graph_family)
+                {
+                    **base_record,
+                    **{
+                        f"{dynamics}_parameter_seed": seeds[0]
+                        for dynamics, seeds in seed_metadata.items()
+                    },
+                    **{
+                        f"{dynamics}_trajectory_seed": seeds[1]
+                        for dynamics, seeds in seed_metadata.items()
+                    },
+                }
             )
             num_steps_values.add(num_steps)
 
@@ -191,11 +278,27 @@ class LargeDiscreteDynamicsDataset:
         if len(num_steps_values) != 1:
             raise ValueError("all retained graphs must share one num_steps value")
 
-        self.samples = [
-            (relative_path, dynamics, source_num_nodes, num_nodes, graph_family)
-            for relative_path, num_nodes, source_num_nodes, graph_family in graph_records
-            for dynamics in DYNAMICS_FIELDS
-        ]
+        self.samples = []
+        for graph_record in graph_records:
+            for dynamics in DYNAMICS_FIELDS:
+                self.samples.append(
+                    {
+                        "sample_index": len(self.samples),
+                        **{
+                            field: value
+                            for field, value in graph_record.items()
+                            if not field.endswith("_parameter_seed")
+                            and not field.endswith("_trajectory_seed")
+                        },
+                        "dynamics": dynamics,
+                        "dynamics_parameter_seed": graph_record[
+                            f"{dynamics}_parameter_seed"
+                        ],
+                        "dynamics_trajectory_seed": graph_record[
+                            f"{dynamics}_trajectory_seed"
+                        ],
+                    }
+                )
         self.graph_count = len(graph_records)
         self.num_steps_per_rollout = num_steps_values.pop()
         self.selected_support_rollouts = _selected_rollout_count(
@@ -210,21 +313,21 @@ class LargeDiscreteDynamicsDataset:
     def __len__(self) -> int:
         return len(self.samples)
 
-    def _record(self, sample_index: int) -> tuple[str, str, int, int, str]:
+    def _record(self, sample_index: int) -> dict[str, int | str]:
         if not isinstance(sample_index, int):
             raise TypeError("sample_index must be an integer")
-        try:
-            return self.samples[sample_index]
-        except IndexError as error:
-            raise IndexError(f"sample_index out of range: {sample_index}") from error
+        if sample_index < 0 or sample_index >= len(self.samples):
+            raise IndexError(f"sample_index out of range: {sample_index}")
+        return self.samples[sample_index]
 
     def _load_pool(self, sample_index: int, pool: str) -> torch.Tensor:
-        relative_path, dynamics, _, expected_num_nodes, _ = self._record(
-            sample_index
-        )
+        record = self._record(sample_index)
+        relative_path = str(record["relative_path"])
+        dynamics = str(record["dynamics"])
+        expected_num_nodes = int(record["num_nodes"])
         graph_path = self.data_root / relative_path
         with np.load(graph_path, allow_pickle=False) as data:
-            num_nodes = _scalar_int(data["num_nodes"], "num_nodes")
+            num_nodes = _scalar_int64(data["num_nodes"], "num_nodes")
             if num_nodes != expected_num_nodes:
                 raise ValueError("num_nodes changed after dataset indexing")
             _validate_disjoint_pools(data, dynamics)
@@ -252,28 +355,16 @@ class LargeDiscreteDynamicsDataset:
 
     def load_adjacency(self, sample_index: int) -> torch.Tensor:
         """Load the binary ground-truth adjacency [N, N]."""
-        relative_path, _, _, expected_num_nodes, _ = self._record(sample_index)
+        record = self._record(sample_index)
+        relative_path = str(record["relative_path"])
+        expected_num_nodes = int(record["num_nodes"])
         graph_path = self.data_root / relative_path
         with np.load(graph_path, allow_pickle=False) as data:
-            num_nodes = _scalar_int(data["num_nodes"], "num_nodes")
+            num_nodes = _scalar_int64(data["num_nodes"], "num_nodes")
             adjacency = np.asarray(data["adjacency"])
         _validate_adjacency(adjacency, num_nodes, expected_num_nodes)
         return torch.from_numpy(adjacency.astype(np.float32))
 
     def sample_metadata(self, sample_index: int) -> dict[str, int | str]:
         """Return plain identifying metadata without loading trajectory arrays."""
-        (
-            relative_path,
-            dynamics,
-            source_num_nodes,
-            num_nodes,
-            graph_family,
-        ) = self._record(sample_index)
-        return {
-            "sample_index": sample_index,
-            "relative_path": relative_path,
-            "dynamics": dynamics,
-            "source_num_nodes": source_num_nodes,
-            "num_nodes": num_nodes,
-            "graph_family": graph_family,
-        }
+        return dict(self._record(sample_index))

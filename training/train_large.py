@@ -31,7 +31,10 @@ from data_loading.initialization_cache import (  # noqa: E402
     KERNEL_SCALES,
     load_initialization_cache,
 )
-from data_loading.large_dynamics import LargeDiscreteDynamicsDataset  # noqa: E402
+from data_loading.large_dynamics import (  # noqa: E402
+    DATASET_VERSION,
+    LargeDiscreteDynamicsDataset,
+)
 from data_loading.structural import DYNAMICS_FIELDS  # noqa: E402
 from modeling.dynamics import (  # noqa: E402
     SharedDynamicsCfC,
@@ -44,7 +47,7 @@ from modeling.large_refiner import SharedLargeGraphRefiner  # noqa: E402
 
 
 SEED = 42
-DATA_ROOT = PROJECT_ROOT / "data_generation" / "data" / "v3_large_source"
+DATA_ROOT = PROJECT_ROOT / "data_generation" / "data" / "large_discrete"
 KERNEL_CHECKPOINT = (
     PROJECT_ROOT / "runs" / "v4_supervised_structural_obs1000_mean" / "best.pt"
 )
@@ -550,6 +553,7 @@ def main() -> None:
     device = torch.device(DEVICE)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested but is unavailable")
+    refiner = SharedLargeGraphRefiner(**REFINER_CONFIG).to(device)
     if TEMPORAL_BACKBONE == "tcn":
         temporal_encoder = SharedDynamicsTCN(**TCN_CONFIG).to(device)
         temporal_encoder_config = dict(TCN_CONFIG)
@@ -560,6 +564,7 @@ def main() -> None:
         output_dir = PROJECT_ROOT / "runs" / "large_refinement_cfc"
     else:
         raise ValueError("TEMPORAL_BACKBONE must be 'tcn' or 'cfc'")
+    one_layer_gcn = SharedOneLayerGCN(**GCN_CONFIG).to(device)
 
     train_dataset = LargeDiscreteDynamicsDataset(
         split="train",
@@ -582,15 +587,17 @@ def main() -> None:
             raise ValueError("large training requires 100 support rollouts")
         if dataset.selected_query_rollouts != SELECTED_QUERY_ROLLOUTS:
             raise ValueError("large training requires 100 query rollouts")
-    if train_dataset.graph_count != 100 or len(train_dataset) != 400:
+    if train_dataset.graph_count != 108 or len(train_dataset) != 432:
         raise ValueError(
-            "source500 training requires 100 graphs x 4 dynamics = 400 samples"
+            "source500 training requires 108 graphs x 4 dynamics = 432 samples"
+        )
+    if validation_dataset.graph_count != 36 or len(validation_dataset) != 144:
+        raise ValueError(
+            "source500 validation requires 36 graphs x 4 dynamics = 144 samples"
         )
 
     train_indices = list(range(len(train_dataset)))
     output_dir.mkdir(parents=True, exist_ok=True)
-    refiner = SharedLargeGraphRefiner(**REFINER_CONFIG).to(device)
-    one_layer_gcn = SharedOneLayerGCN(**GCN_CONFIG).to(device)
     optimizer_refiner = torch.optim.AdamW(
         refiner.parameters(),
         lr=LR_REFINER,
@@ -603,12 +610,18 @@ def main() -> None:
     )
     configuration: dict[str, Any] = {
         "model_version": MODEL_VERSION,
+        "seed": SEED,
+        "dataset_version": DATASET_VERSION,
         "temporal_backbone": TEMPORAL_BACKBONE,
         "temporal_encoder_config": temporal_encoder_config,
         "gcn_config": dict(GCN_CONFIG),
         "refiner_config": dict(REFINER_CONFIG),
         "data_root": str(DATA_ROOT.resolve()),
         "source_num_nodes_filter": SOURCE_NUM_NODES_FILTER,
+        "train_graph_count": train_dataset.graph_count,
+        "validation_graph_count": validation_dataset.graph_count,
+        "train_sample_count": len(train_dataset),
+        "validation_sample_count": len(validation_dataset),
         "kernel_checkpoint": str(KERNEL_CHECKPOINT.resolve()),
         "kernel_model_version": KERNEL_MODEL_VERSION,
         "kernel_scales": list(KERNEL_SCALES),
@@ -681,6 +694,9 @@ def main() -> None:
             "validation_refined_threshold"
         ]
         _write_json(output_dir / "config.json", configuration)
+        overall = validation["overall"]
+        initial_metrics = overall["initial"]
+        refined_metrics = overall["refined"]
         history.append(
             {
                 "epoch": epoch,
@@ -698,6 +714,45 @@ def main() -> None:
                 "validation_refined_threshold": validation[
                     "validation_refined_threshold"
                 ],
+                "validation_initial_average_precision": initial_metrics[
+                    "average_precision"
+                ],
+                "validation_initial_pr_auc": initial_metrics["pr_auc"],
+                "validation_initial_roc_auc": initial_metrics["roc_auc"],
+                "validation_initial_f1": initial_metrics["f1"],
+                "validation_initial_jaccard": initial_metrics["jaccard"],
+                "validation_initial_true_density": initial_metrics[
+                    "true_density"
+                ],
+                "validation_initial_predicted_density": initial_metrics[
+                    "predicted_density"
+                ],
+                "validation_refined_average_precision": refined_metrics[
+                    "average_precision"
+                ],
+                "validation_refined_pr_auc": refined_metrics["pr_auc"],
+                "validation_refined_roc_auc": refined_metrics["roc_auc"],
+                "validation_refined_f1": refined_metrics["f1"],
+                "validation_refined_jaccard": refined_metrics["jaccard"],
+                "validation_refined_true_density": refined_metrics[
+                    "true_density"
+                ],
+                "validation_refined_predicted_density": refined_metrics[
+                    "predicted_density"
+                ],
+                "validation_alpha": overall["alpha"],
+                "validation_delta_log_degree": overall["delta_log_degree"],
+                "validation_degree_scale": overall["degree_scale"],
+                "validation_initial_mean_soft_degree": overall[
+                    "initial_mean_soft_degree"
+                ],
+                "validation_target_mean_soft_degree": overall[
+                    "target_mean_soft_degree"
+                ],
+                "validation_refined_mean_soft_degree": overall[
+                    "refined_mean_soft_degree"
+                ],
+                "validation_calibration_bias": overall["calibration_bias"],
             }
         )
         _write_history(output_dir / "history.csv", history)

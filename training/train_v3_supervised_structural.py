@@ -375,14 +375,16 @@ def main() -> None:
         "train",
         args.train_root,
         observation_budget=args.observation_budget,
-        randomize_support_rollouts=True,
+        trajectory_pool="support",
+        randomize_rollouts=True,
         sampling_seed=SEED,
     )
     validation_dataset = StructuralTrainingDataset(
         "validation",
         args.validation_root,
         observation_budget=args.observation_budget,
-        randomize_support_rollouts=False,
+        trajectory_pool="support",
+        randomize_rollouts=False,
         sampling_seed=SEED,
     )
     if (
@@ -391,8 +393,8 @@ def main() -> None:
     ):
         raise ValueError("train and validation num_steps_per_rollout must match")
     if (
-        train_dataset.selected_support_rollouts
-        != validation_dataset.selected_support_rollouts
+        train_dataset.selected_rollouts
+        != validation_dataset.selected_rollouts
     ):
         raise ValueError("train and validation selected support rollouts must match")
     validation_single_class_samples = _count_single_class_graph_samples(
@@ -444,7 +446,7 @@ def main() -> None:
         ),
         "observation_budget": train_dataset.observation_budget,
         "num_steps_per_rollout": train_dataset.num_steps_per_rollout,
-        "selected_support_rollouts": train_dataset.selected_support_rollouts,
+        "selected_support_rollouts": train_dataset.selected_rollouts,
         "train_rollout_sampling": "epoch_random_condition_balanced",
         "validation_rollout_sampling": "deterministic_condition_balanced",
         "rollout_sampling_seed": SEED,

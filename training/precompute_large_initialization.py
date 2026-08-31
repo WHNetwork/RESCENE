@@ -26,7 +26,7 @@ from modeling.multiscale_initializer import (  # noqa: E402
 )
 
 
-DATA_ROOT = PROJECT_ROOT / "data_generation" / "data" / "v3_large_source"
+DATA_ROOT = PROJECT_ROOT / "data_generation" / "data" / "large_discrete"
 KERNEL_CHECKPOINT = (
     PROJECT_ROOT / "runs" / "v4_supervised_structural_obs1000_mean" / "best.pt"
 )
@@ -41,8 +41,10 @@ INITIALIZER_OBSERVATION_BUDGET = 1000
 PRECOMPUTE_TARGETS = (
     ("train", 500),
     ("validation", 500),
-    ("test_iid", 500),
+    ("test_n500", 500),
     ("test_n100", 100),
+    ("test_n200", 200),
+    ("test_n1000", 1000),
 )
 
 

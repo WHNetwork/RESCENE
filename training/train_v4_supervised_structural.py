@@ -1,4 +1,4 @@
-"""Train V4 structural inference on complete V2 small graphs."""
+"""Train V4 structural inference on the small_discrete dataset."""
 
 from __future__ import annotations
 
@@ -48,6 +48,8 @@ LEARNING_RATE = 1.0e-3
 WEIGHT_DECAY = 1.0e-4
 SEED = 42
 THRESHOLD_CANDIDATES = tuple(np.linspace(0.05, 0.95, 19).tolist())
+DATASET_VERSION = "small_discrete_v1"
+DATA_ROOT = PROJECT_ROOT / "data_generation" / "data" / "small_discrete"
 
 MODEL_CONFIG = {
     "input_dim": 1,
@@ -320,21 +322,7 @@ def _manifest_node_filter_statistics(
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train supervised RESCENE V4.")
-    parser.add_argument(
-        "--train-root",
-        type=Path,
-        default=(
-            PROJECT_ROOT
-            / "data_generation"
-            / "data"
-            / "v2_expanded_5k_obs1000"
-        ),
-    )
-    parser.add_argument(
-        "--validation-root",
-        type=Path,
-        default=PROJECT_ROOT / "data_generation" / "data" / "v2_obs1000",
-    )
+    parser.add_argument("--data-root", type=Path, default=DATA_ROOT)
     parser.add_argument(
         "--output-dir",
         type=Path,
@@ -368,23 +356,25 @@ def main() -> None:
     output_dir = args.output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     train_filter_statistics = _manifest_node_filter_statistics(
-        args.train_root, "train"
+        args.data_root, "train"
     )
     validation_filter_statistics = _manifest_node_filter_statistics(
-        args.validation_root, "validation"
+        args.data_root, "validation"
     )
     train_dataset = StructuralTrainingDataset(
         "train",
-        args.train_root,
+        args.data_root,
         observation_budget=args.observation_budget,
-        randomize_support_rollouts=True,
+        trajectory_pool="support",
+        randomize_rollouts=True,
         sampling_seed=SEED,
     )
     validation_dataset = StructuralTrainingDataset(
         "validation",
-        args.validation_root,
+        args.data_root,
         observation_budget=args.observation_budget,
-        randomize_support_rollouts=False,
+        trajectory_pool="query",
+        randomize_rollouts=False,
         sampling_seed=SEED,
     )
     if (
@@ -393,13 +383,13 @@ def main() -> None:
     ):
         raise ValueError("train and validation num_steps_per_rollout must match")
     if (
-        train_dataset.selected_support_rollouts
-        != validation_dataset.selected_support_rollouts
+        train_dataset.selected_rollouts
+        != validation_dataset.selected_rollouts
     ):
-        raise ValueError("train and validation selected support rollouts must match")
+        raise ValueError("train and validation selected rollout counts must match")
     print(f"Observation budget: {train_dataset.observation_budget}")
     print(f"Num steps per rollout: {train_dataset.num_steps_per_rollout}")
-    print(f"Selected support rollouts: {train_dataset.selected_support_rollouts}")
+    print(f"Selected rollouts: {train_dataset.selected_rollouts}")
 
     validation_single_class_samples = _count_single_class_graph_samples(
         validation_dataset
@@ -435,18 +425,22 @@ def main() -> None:
     configuration = {
         "model_version": "v4_node_time_mean_obs1000",
         "model_class": "RESCENEV4SupervisedStructuralModel",
-        "train_root": str(args.train_root.resolve()),
+        "dataset_version": DATASET_VERSION,
+        "data_root": str(args.data_root.resolve()),
+        "train_root": str(args.data_root.resolve()),
         "train_manifest": str(
-            args.train_root.resolve() / "manifests" / "iid_all_families.json"
+            args.data_root.resolve() / "manifests" / "iid_all_families.json"
         ),
-        "validation_root": str(args.validation_root.resolve()),
+        "validation_root": str(args.data_root.resolve()),
         "validation_manifest": str(
-            args.validation_root.resolve()
+            args.data_root.resolve()
             / "manifests"
             / "iid_all_families.json"
         ),
         "train_split": "train",
         "validation_split": "validation",
+        "train_trajectory_pool": "support",
+        "validation_trajectory_pool": "query",
         "train_node_counts": train_dataset.node_counts,
         "validation_node_counts": validation_dataset.node_counts,
         "train_sample_count": len(train_dataset),
@@ -458,7 +452,9 @@ def main() -> None:
         ),
         "observation_budget": train_dataset.observation_budget,
         "num_steps_per_rollout": train_dataset.num_steps_per_rollout,
-        "selected_support_rollouts": train_dataset.selected_support_rollouts,
+        "selected_rollouts": train_dataset.selected_rollouts,
+        "selected_support_rollouts": train_dataset.selected_rollouts,
+        "selected_query_rollouts": validation_dataset.selected_rollouts,
         "train_rollout_sampling": "epoch_random_condition_balanced",
         "validation_rollout_sampling": "deterministic_condition_balanced",
         "rollout_sampling_seed": SEED,

@@ -38,7 +38,7 @@ from modeling.dynamics import (  # noqa: E402
 from modeling.large_refiner import SharedLargeGraphRefiner  # noqa: E402
 
 
-DATA_ROOT = PROJECT_ROOT / "data_generation" / "data" / "v3_large_source"
+DATA_ROOT = PROJECT_ROOT / "data_generation" / "data" / "large_discrete"
 INITIALIZATION_CACHE_ROOT = (
     PROJECT_ROOT
     / "runs"
@@ -46,14 +46,19 @@ INITIALIZATION_CACHE_ROOT = (
     / "initialization_cache"
 )
 CHECKPOINT_PATH = PROJECT_ROOT / "runs" / "large_refinement_cfc" / "best.pt"
+KERNEL_CHECKPOINT = (
+    PROJECT_ROOT / "runs" / "v4_supervised_structural_obs1000_mean" / "best.pt"
+)
 OUTPUT_ROOT = CHECKPOINT_PATH.parent / "evaluation"
 DEVICE = "cuda:3"
 MODEL_VERSION = "large_shared_refiner_temporal_gcn_v4_kernel"
 INITIALIZER_OBSERVATION_BUDGET = 1000
 DYNAMICS_OBSERVATION_BUDGET = 1000
 EVALUATION_TARGETS = (
-    ("n500", "test_iid", 500),
     ("n100", "test_n100", 100),
+    ("n200", "test_n200", 200),
+    ("n500", "test_n500", 500),
+    ("n1000", "test_n1000", 1000),
 )
 
 
@@ -155,7 +160,6 @@ def _evaluate_target(
     configuration = checkpoint["configuration"]
     initial_threshold = float(configuration["validation_initial_threshold"])
     refined_threshold = float(configuration["validation_refined_threshold"])
-    kernel_checkpoint = Path(configuration["kernel_checkpoint"])
     dataset = LargeDiscreteDynamicsDataset(
         split=split,
         data_root=DATA_ROOT,
@@ -180,7 +184,7 @@ def _evaluate_target(
                 INITIALIZATION_CACHE_ROOT,
                 dataset,
                 sample_index,
-                kernel_checkpoint,
+                KERNEL_CHECKPOINT,
             ).items()
         }
         query_x = dataset.load_query_x(sample_index).to(device)
@@ -250,6 +254,14 @@ def _evaluate_target(
 
     graph_families = sorted({str(record["graph_family"]) for record in records})
     summary = {
+        "source_num_nodes": source_num_nodes_filter,
+        "actual_num_nodes": {
+            "min": min(int(record["num_nodes"]) for record in records),
+            "mean": float(
+                np.mean([int(record["num_nodes"]) for record in records])
+            ),
+            "max": max(int(record["num_nodes"]) for record in records),
+        },
         "overall": _aggregate(records),
         "by_dynamics": {
             dynamics: _aggregate(

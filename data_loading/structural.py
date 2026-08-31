@@ -70,17 +70,33 @@ def _selected_rollout_count(observation_budget: int, num_steps: int) -> int:
     return observation_budget // num_steps
 
 
-def _extract_support_rollouts(
+def _extract_pool_rollouts(
     data: np.lib.npyio.NpzFile,
     dynamics_field: str,
+    pool: str,
     num_nodes: int,
     observation_budget: int,
     rng: np.random.Generator | None = None,
 ) -> np.ndarray:
+    if pool not in {"support", "query"}:
+        raise ValueError("trajectory_pool must be 'support' or 'query'")
     states_key = f"{dynamics_field}_states"
-    indices_key = f"{dynamics_field}_support_indices"
+    indices_key = f"{dynamics_field}_{pool}_indices"
     if states_key not in data or indices_key not in data or "num_steps" not in data:
         raise KeyError(f"missing {states_key}, {indices_key}, or num_steps")
+
+    support_key = f"{dynamics_field}_support_indices"
+    query_key = f"{dynamics_field}_query_indices"
+    if support_key not in data or query_key not in data:
+        raise KeyError(f"missing {support_key} or {query_key}")
+    support_indices = np.asarray(data[support_key])
+    query_indices = np.asarray(data[query_key])
+    if support_indices.dtype != np.int64 or query_indices.dtype != np.int64:
+        raise ValueError("support/query indices must have dtype int64")
+    if support_indices.ndim != 1 or query_indices.ndim != 1:
+        raise ValueError("support/query indices must be one-dimensional")
+    if np.intersect1d(support_indices, query_indices).size:
+        raise ValueError(f"{dynamics_field} support and query pools overlap")
 
     num_steps = _scalar_int(data["num_steps"], "num_steps")
     num_selected_rollouts = _selected_rollout_count(
@@ -88,40 +104,40 @@ def _extract_support_rollouts(
         num_steps,
     )
     states = np.asarray(data[states_key])
-    support_indices = np.asarray(data[indices_key], dtype=np.int64)
+    pool_indices = np.asarray(data[indices_key])
     if dynamics_field == "voter":
-        if states.ndim != 3 or support_indices.ndim != 1:
-            raise ValueError("voter support arrays have invalid shapes")
-        if support_indices.size < num_selected_rollouts:
-            raise ValueError("voter support pool is smaller than observation_budget")
+        if states.ndim != 3 or pool_indices.ndim != 1:
+            raise ValueError(f"voter {pool} arrays have invalid shapes")
+        if pool_indices.size < num_selected_rollouts:
+            raise ValueError(f"voter {pool} pool is smaller than observation_budget")
         if states.shape[1:] != (num_steps + 1, num_nodes):
             raise ValueError("voter states shape is inconsistent with num_steps or nodes")
-        if np.any(support_indices < 0) or np.any(support_indices >= states.shape[0]):
-            raise ValueError("voter support indices are out of range")
+        if np.any(pool_indices < 0) or np.any(pool_indices >= states.shape[0]):
+            raise ValueError(f"voter {pool} indices are out of range")
         if rng is None:
-            selected_indices = support_indices[:num_selected_rollouts]
+            selected_indices = pool_indices[:num_selected_rollouts]
         else:
             selected_indices = rng.choice(
-                support_indices,
+                pool_indices,
                 size=num_selected_rollouts,
                 replace=False,
             )
         selected = states[selected_indices]
     else:
-        if states.ndim != 4 or support_indices.ndim != 1:
-            raise ValueError(f"{dynamics_field} support arrays have invalid shapes")
+        if states.ndim != 4 or pool_indices.ndim != 1:
+            raise ValueError(f"{dynamics_field} {pool} arrays have invalid shapes")
         if states.shape[2:] != (num_steps + 1, num_nodes):
             raise ValueError(
                 f"{dynamics_field} states shape is inconsistent with num_steps or nodes"
             )
-        if np.any(support_indices < 0) or np.any(support_indices >= states.shape[1]):
-            raise ValueError(f"{dynamics_field} support indices are out of range")
-        if states.shape[0] * support_indices.size < num_selected_rollouts:
+        if np.any(pool_indices < 0) or np.any(pool_indices >= states.shape[1]):
+            raise ValueError(f"{dynamics_field} {pool} indices are out of range")
+        if states.shape[0] * pool_indices.size < num_selected_rollouts:
             raise ValueError(
-                f"{dynamics_field} support pool is smaller than observation_budget"
+                f"{dynamics_field} {pool} pool is smaller than observation_budget"
             )
         if rng is None:
-            selected = states[:, support_indices, :, :].transpose(1, 0, 2, 3)
+            selected = states[:, pool_indices, :, :].transpose(1, 0, 2, 3)
             selected = selected.reshape(-1, num_steps + 1, num_nodes)
             selected = selected[:num_selected_rollouts]
         else:
@@ -137,13 +153,13 @@ def _extract_support_rollouts(
                 rollout_counts[extra_conditions] += 1
             selected_by_condition = []
             for condition_index, rollout_count in enumerate(rollout_counts):
-                if rollout_count > support_indices.size:
+                if rollout_count > pool_indices.size:
                     raise ValueError(
                         f"{dynamics_field} condition {condition_index} has an "
-                        "insufficient support pool"
+                        f"insufficient {pool} pool"
                     )
                 selected_indices = rng.choice(
-                    support_indices,
+                    pool_indices,
                     size=int(rollout_count),
                     replace=False,
                 )
@@ -154,9 +170,9 @@ def _extract_support_rollouts(
             selected = selected[rng.permutation(num_selected_rollouts)]
 
     if selected.shape != (num_selected_rollouts, num_steps + 1, num_nodes):
-        raise ValueError(f"{dynamics_field} selected support shape is inconsistent")
+        raise ValueError(f"{dynamics_field} selected {pool} shape is inconsistent")
     if not np.all((selected == 0) | (selected == 1)):
-        raise ValueError(f"{dynamics_field} support states must be binary")
+        raise ValueError(f"{dynamics_field} {pool} states must be binary")
 
     # Stored states are [R, T, N]; the model consumes [R, N, T, C].
     return np.transpose(selected, (0, 2, 1))[..., None].astype(
@@ -171,9 +187,10 @@ class StructuralTrainingDataset(Dataset):
     def __init__(
         self,
         split: str,
-        v2_root: Path,
+        data_root: Path,
         observation_budget: int = DEFAULT_OBSERVATION_BUDGET,
-        randomize_support_rollouts: bool = False,
+        trajectory_pool: str = "support",
+        randomize_rollouts: bool = False,
         sampling_seed: int = 0,
     ) -> None:
         if not isinstance(observation_budget, int):
@@ -183,15 +200,18 @@ class StructuralTrainingDataset(Dataset):
                 f"observation_budget must be in [1, {MAX_OBSERVATION_BUDGET}]"
             )
         self.observation_budget = observation_budget
-        if not isinstance(randomize_support_rollouts, bool):
-            raise ValueError("randomize_support_rollouts must be boolean")
+        if trajectory_pool not in {"support", "query"}:
+            raise ValueError("trajectory_pool must be 'support' or 'query'")
+        self.trajectory_pool = trajectory_pool
+        if not isinstance(randomize_rollouts, bool):
+            raise ValueError("randomize_rollouts must be boolean")
         if not isinstance(sampling_seed, int) or sampling_seed < 0:
             raise ValueError("sampling_seed must be a non-negative integer")
-        self.randomize_support_rollouts = randomize_support_rollouts
+        self.randomize_rollouts = randomize_rollouts
         self.sampling_seed = sampling_seed
         self.epoch = 0
-        self.v2_root = Path(v2_root).resolve()
-        manifest_path = self.v2_root / "manifests" / "iid_all_families.json"
+        self.data_root = Path(data_root).resolve()
+        manifest_path = self.data_root / "manifests" / "iid_all_families.json"
         with manifest_path.open("r", encoding="utf-8") as handle:
             manifest = json.load(handle)
         if split not in manifest or not isinstance(manifest[split], list):
@@ -202,7 +222,7 @@ class StructuralTrainingDataset(Dataset):
         for relative_path in manifest[split]:
             if not isinstance(relative_path, str):
                 raise TypeError("manifest graph paths must be strings")
-            graph_path = self.v2_root / relative_path
+            graph_path = self.data_root / relative_path
             with np.load(graph_path, allow_pickle=False) as data:
                 num_nodes = _scalar_int(data["num_nodes"], "num_nodes")
                 num_steps = _scalar_int(data["num_steps"], "num_steps")
@@ -225,7 +245,7 @@ class StructuralTrainingDataset(Dataset):
         if len(num_steps_values) != 1:
             raise ValueError("all retained graphs must have one shared num_steps value")
         self.num_steps_per_rollout = num_steps_values.pop()
-        self.selected_support_rollouts = _selected_rollout_count(
+        self.selected_rollouts = _selected_rollout_count(
             observation_budget,
             self.num_steps_per_rollout,
         )
@@ -245,26 +265,27 @@ class StructuralTrainingDataset(Dataset):
     def load_adjacency(self, sample_index: int) -> torch.Tensor:
         relative_path, expected_num_nodes, _ = self.samples[sample_index]
         return _load_adjacency(
-            self.v2_root / relative_path,
+            self.data_root / relative_path,
             expected_num_nodes,
         )
 
     def __getitem__(self, sample_index: int) -> dict[str, torch.Tensor]:
         relative_path, expected_num_nodes, dynamics_field = self.samples[sample_index]
-        graph_path = self.v2_root / relative_path
+        graph_path = self.data_root / relative_path
         with np.load(graph_path, allow_pickle=False) as data:
             num_nodes = _scalar_int(data["num_nodes"], "num_nodes")
             adjacency = np.asarray(data["adjacency"])
             rng = None
-            if self.randomize_support_rollouts:
+            if self.randomize_rollouts:
                 rng = np.random.default_rng(
                     np.random.SeedSequence(
                         [self.sampling_seed, self.epoch, sample_index]
                     )
                 )
-            trajectories = _extract_support_rollouts(
+            trajectories = _extract_pool_rollouts(
                 data,
                 dynamics_field,
+                self.trajectory_pool,
                 num_nodes,
                 self.observation_budget,
                 rng=rng,
@@ -414,9 +435,10 @@ class StructuralInferenceDataset(Dataset):
         with np.load(graph_path, allow_pickle=False) as data:
             num_nodes = _scalar_int(data["num_nodes"], "num_nodes")
             adjacency = np.asarray(data["adjacency"])
-            trajectories = _extract_support_rollouts(
+            trajectories = _extract_pool_rollouts(
                 data,
                 dynamics,
+                "support",
                 num_nodes,
                 self.observation_budget,
             )
