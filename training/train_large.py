@@ -1,0 +1,730 @@
+"""Train the shared large refiner through blind next-step dynamics prediction."""
+
+from __future__ import annotations
+
+import csv
+import json
+import random
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from sklearn.metrics import (
+    auc,
+    average_precision_score,
+    f1_score,
+    jaccard_score,
+    precision_recall_curve,
+    roc_auc_score,
+)
+from tqdm import tqdm
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from data_loading.initialization_cache import (  # noqa: E402
+    KERNEL_MODEL_VERSION,
+    KERNEL_SCALES,
+    load_initialization_cache,
+)
+from data_loading.large_dynamics import LargeDiscreteDynamicsDataset  # noqa: E402
+from data_loading.structural import DYNAMICS_FIELDS  # noqa: E402
+from modeling.dynamics import (  # noqa: E402
+    SharedDynamicsCfC,
+    SharedDynamicsTCN,
+    SharedOneLayerGCN,
+    dynamics_prediction_loss,
+    next_step_accuracy,
+)
+from modeling.large_refiner import SharedLargeGraphRefiner  # noqa: E402
+
+
+SEED = 42
+DATA_ROOT = PROJECT_ROOT / "data_generation" / "data" / "v3_large_source"
+KERNEL_CHECKPOINT = (
+    PROJECT_ROOT / "runs" / "v4_supervised_structural_obs1000_mean" / "best.pt"
+)
+INITIALIZATION_CACHE_ROOT = (
+    PROJECT_ROOT
+    / "runs"
+    / "large_alternating_refinement"
+    / "initialization_cache"
+)
+DEVICE = "cuda:3"
+TEMPORAL_BACKBONE = "cfc"
+SOURCE_NUM_NODES_FILTER = 500
+INITIALIZER_OBSERVATION_BUDGET = 1000
+DYNAMICS_OBSERVATION_BUDGET = 1000
+SELECTED_SUPPORT_ROLLOUTS = 100
+SELECTED_QUERY_ROLLOUTS = 100
+NUM_STEPS_PER_ROLLOUT = 10
+WARMUP_STEPS = 400
+CYCLES = 40
+REFINER_STEPS = 50
+DYNAMICS_STEPS = 50
+LR_REFINER = 1.0e-3
+LR_DYNAMICS = 1.0e-3
+WEIGHT_DECAY = 1.0e-4
+THRESHOLD_CANDIDATES = tuple(np.linspace(0.05, 0.95, 19).tolist())
+TCN_CONFIG = {
+    "input_dim": 1,
+    "hidden_dim": 128,
+    "tcn_layers": 2,
+    "dropout": 0.1,
+}
+CFC_CONFIG = {
+    "input_dim": 1,
+    "hidden_dim": 128,
+}
+GCN_CONFIG = {
+    "hidden_dim": 128,
+}
+REFINER_CONFIG = {
+    "pair_hidden_dim": 64,
+    "head_hidden_dim": 128,
+    "dropout": 0.0,
+}
+MODEL_VERSION = "large_shared_refiner_temporal_gcn_v4_kernel"
+
+
+def _set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def _set_trainable(module: torch.nn.Module, enabled: bool) -> None:
+    for parameter in module.parameters():
+        parameter.requires_grad_(enabled)
+        if not enabled:
+            parameter.grad = None
+
+
+def _to_device_initialization(
+    values: dict[str, torch.Tensor],
+    device: torch.device,
+) -> dict[str, torch.Tensor]:
+    return {field: value.to(device) for field, value in values.items()}
+
+
+def _load_initialization(
+    dataset: LargeDiscreteDynamicsDataset,
+    sample_index: int,
+    device: torch.device,
+) -> dict[str, torch.Tensor]:
+    return _to_device_initialization(
+        load_initialization_cache(
+            INITIALIZATION_CACHE_ROOT,
+            dataset,
+            sample_index,
+            KERNEL_CHECKPOINT,
+        ),
+        device,
+    )
+
+
+def _refine(
+    refiner: SharedLargeGraphRefiner,
+    values: dict[str, torch.Tensor],
+) -> dict[str, torch.Tensor]:
+    return refiner(
+        values["z10"],
+        values["z15"],
+        values["z20"],
+        values["lagged_correlation"],
+    )
+
+
+def warmup_dynamics_predictor(
+    refiner: SharedLargeGraphRefiner,
+    temporal_encoder: torch.nn.Module,
+    gcn: SharedOneLayerGCN,
+    dataset: LargeDiscreteDynamicsDataset,
+    sample_indices: list[int],
+    optimizer: torch.optim.Optimizer,
+    device: torch.device,
+    steps: int,
+) -> float:
+    _set_trainable(refiner, False)
+    _set_trainable(temporal_encoder, True)
+    _set_trainable(gcn, True)
+    refiner.eval()
+    temporal_encoder.train()
+    gcn.train()
+    losses: list[float] = []
+    progress = tqdm(
+        range(steps),
+        desc="Dynamics warm-up",
+        ncols=120,
+        dynamic_ncols=False,
+        ascii=True,
+        leave=True,
+    )
+    for _ in progress:
+        sample_index = random.choice(sample_indices)
+        values = _load_initialization(dataset, sample_index, device)
+        query_x = dataset.load_query_x(sample_index).to(device)
+        optimizer.zero_grad(set_to_none=True)
+        adjacency = torch.sigmoid(values["initial_logits"])
+        diagonal = torch.eye(
+            int(adjacency.shape[0]),
+            dtype=torch.bool,
+            device=adjacency.device,
+        )
+        adjacency = adjacency.masked_fill(diagonal, 0.0)
+        prediction_logits = gcn(temporal_encoder(query_x), adjacency)
+        loss = dynamics_prediction_loss(prediction_logits, query_x)
+        loss.backward()
+        optimizer.step()
+        losses.append(float(loss.item()))
+        progress.set_postfix(loss=f"{loss.item():.4f}")
+    return float(np.mean(losses))
+
+
+def train_refiner_phase(
+    refiner: SharedLargeGraphRefiner,
+    temporal_encoder: torch.nn.Module,
+    gcn: SharedOneLayerGCN,
+    dataset: LargeDiscreteDynamicsDataset,
+    sample_indices: list[int],
+    optimizer: torch.optim.Optimizer,
+    device: torch.device,
+    steps: int,
+) -> float:
+    _set_trainable(refiner, True)
+    _set_trainable(temporal_encoder, False)
+    _set_trainable(gcn, False)
+    refiner.train()
+    temporal_encoder.eval()
+    gcn.eval()
+    losses: list[float] = []
+    progress = tqdm(
+        range(steps),
+        desc="Refiner phase",
+        ncols=120,
+        dynamic_ncols=False,
+        ascii=True,
+        leave=True,
+    )
+    for _ in progress:
+        sample_index = random.choice(sample_indices)
+        values = _load_initialization(dataset, sample_index, device)
+        query_x = dataset.load_query_x(sample_index).to(device)
+        optimizer.zero_grad(set_to_none=True)
+        with torch.no_grad():
+            temporal_hidden = temporal_encoder(query_x)
+        refined_output = _refine(refiner, values)
+        prediction_logits = gcn(
+            temporal_hidden,
+            refined_output["adjacency"],
+        )
+        loss = dynamics_prediction_loss(prediction_logits, query_x)
+        loss.backward()
+        optimizer.step()
+        losses.append(float(loss.item()))
+        progress.set_postfix(loss=f"{loss.item():.4f}")
+    return float(np.mean(losses))
+
+
+def train_dynamics_phase(
+    refiner: SharedLargeGraphRefiner,
+    temporal_encoder: torch.nn.Module,
+    gcn: SharedOneLayerGCN,
+    dataset: LargeDiscreteDynamicsDataset,
+    sample_indices: list[int],
+    optimizer: torch.optim.Optimizer,
+    device: torch.device,
+    steps: int,
+) -> float:
+    _set_trainable(refiner, False)
+    _set_trainable(temporal_encoder, True)
+    _set_trainable(gcn, True)
+    refiner.eval()
+    temporal_encoder.train()
+    gcn.train()
+    losses: list[float] = []
+    progress = tqdm(
+        range(steps),
+        desc="Dynamics phase",
+        ncols=120,
+        dynamic_ncols=False,
+        ascii=True,
+        leave=True,
+    )
+    for _ in progress:
+        sample_index = random.choice(sample_indices)
+        values = _load_initialization(dataset, sample_index, device)
+        query_x = dataset.load_query_x(sample_index).to(device)
+        optimizer.zero_grad(set_to_none=True)
+        with torch.no_grad():
+            refined_adjacency = _refine(refiner, values)["adjacency"]
+        prediction_logits = gcn(
+            temporal_encoder(query_x),
+            refined_adjacency,
+        )
+        loss = dynamics_prediction_loss(prediction_logits, query_x)
+        loss.backward()
+        optimizer.step()
+        losses.append(float(loss.item()))
+        progress.set_postfix(loss=f"{loss.item():.4f}")
+    return float(np.mean(losses))
+
+
+def _edge_arrays(
+    adjacency: torch.Tensor,
+    soft_adjacency: torch.Tensor,
+) -> tuple[np.ndarray, np.ndarray]:
+    num_nodes = int(adjacency.shape[0])
+    upper = torch.triu_indices(num_nodes, num_nodes, offset=1)
+    labels = adjacency[upper[0], upper[1]].detach().cpu().numpy()
+    scores = soft_adjacency[upper[0], upper[1]].detach().cpu().numpy()
+    return labels, scores
+
+
+def _ranking_metrics(
+    labels: np.ndarray,
+    scores: np.ndarray,
+) -> dict[str, float | None]:
+    precision, recall, _ = precision_recall_curve(labels, scores)
+    return {
+        "average_precision": float(average_precision_score(labels, scores)),
+        "pr_auc": float(auc(recall[::-1], precision[::-1])),
+        "roc_auc": (
+            float(roc_auc_score(labels, scores))
+            if np.unique(labels).size == 2
+            else None
+        ),
+    }
+
+
+def _threshold_metrics(
+    labels: np.ndarray,
+    scores: np.ndarray,
+    threshold: float,
+) -> dict[str, float]:
+    predictions = (scores >= threshold).astype(np.float32)
+    return {
+        "f1": float(f1_score(labels, predictions, zero_division=0)),
+        "jaccard": float(jaccard_score(labels, predictions, zero_division=0)),
+        "true_density": float(labels.mean()),
+        "predicted_density": float(predictions.mean()),
+    }
+
+
+def _select_global_threshold(
+    graph_scores: list[tuple[np.ndarray, np.ndarray]],
+) -> float:
+    threshold_results: list[tuple[float, float, float]] = []
+    for threshold in THRESHOLD_CANDIDATES:
+        per_graph = [
+            _threshold_metrics(labels, scores, threshold)
+            for labels, scores in graph_scores
+        ]
+        threshold_results.append(
+            (
+                threshold,
+                float(np.mean([values["f1"] for values in per_graph])),
+                float(np.mean([values["jaccard"] for values in per_graph])),
+            )
+        )
+    selected = max(
+        threshold_results,
+        key=lambda values: (values[1], values[2], -values[0]),
+    )
+    return float(selected[0])
+
+
+def _mean_optional(values: list[float | None]) -> float | None:
+    retained = [value for value in values if value is not None]
+    return float(np.mean(retained)) if retained else None
+
+
+def _aggregate(records: list[dict[str, Any]]) -> dict[str, Any]:
+    scalar_fields = (
+        "dynamics_bce",
+        "next_step_accuracy",
+        "alpha",
+        "delta_log_degree",
+        "degree_scale",
+        "initial_mean_soft_degree",
+        "target_mean_soft_degree",
+        "refined_mean_soft_degree",
+        "calibration_bias",
+    )
+    structural_fields = (
+        "average_precision",
+        "pr_auc",
+        "roc_auc",
+        "f1",
+        "jaccard",
+        "true_density",
+        "predicted_density",
+    )
+    return {
+        "sample_count": len(records),
+        **{
+            field: float(np.mean([record[field] for record in records]))
+            for field in scalar_fields
+        },
+        "initial": {
+            field: _mean_optional(
+                [record["initial"][field] for record in records]
+            )
+            for field in structural_fields
+        },
+        "refined": {
+            field: _mean_optional(
+                [record["refined"][field] for record in records]
+            )
+            for field in structural_fields
+        },
+    }
+
+
+def validate(
+    refiner: SharedLargeGraphRefiner,
+    temporal_encoder: torch.nn.Module,
+    gcn: SharedOneLayerGCN,
+    dataset: LargeDiscreteDynamicsDataset,
+    device: torch.device,
+) -> dict[str, Any]:
+    refiner.eval()
+    temporal_encoder.eval()
+    gcn.eval()
+    records: list[dict[str, Any]] = []
+    initial_graph_scores: list[tuple[np.ndarray, np.ndarray]] = []
+    refined_graph_scores: list[tuple[np.ndarray, np.ndarray]] = []
+
+    for sample_index in range(len(dataset)):
+        metadata = dataset.sample_metadata(sample_index)
+        values = _load_initialization(dataset, sample_index, device)
+        query_x = dataset.load_query_x(sample_index).to(device)
+        adjacency = dataset.load_adjacency(sample_index).to(device)
+        with torch.no_grad():
+            initial_adjacency = torch.sigmoid(values["initial_logits"])
+            diagonal = torch.eye(
+                int(initial_adjacency.shape[0]),
+                dtype=torch.bool,
+                device=device,
+            )
+            initial_adjacency = initial_adjacency.masked_fill(diagonal, 0.0)
+            refined_output = _refine(refiner, values)
+            prediction_logits = gcn(
+                temporal_encoder(query_x),
+                refined_output["adjacency"],
+            )
+            dynamics_bce = dynamics_prediction_loss(prediction_logits, query_x)
+            accuracy = next_step_accuracy(prediction_logits, query_x)
+
+        labels, initial_scores = _edge_arrays(adjacency, initial_adjacency)
+        _, refined_scores = _edge_arrays(
+            adjacency,
+            refined_output["adjacency"],
+        )
+        initial_graph_scores.append((labels, initial_scores))
+        refined_graph_scores.append((labels, refined_scores))
+        records.append(
+            {
+                **metadata,
+                "dynamics_bce": float(dynamics_bce.item()),
+                "next_step_accuracy": float(accuracy.item()),
+                "alpha": float(refined_output["alpha"].item()),
+                "delta_log_degree": float(
+                    refined_output["delta_log_degree"].item()
+                ),
+                "degree_scale": float(refined_output["degree_scale"].item()),
+                "initial_mean_soft_degree": float(
+                    refined_output["initial_mean_soft_degree"].item()
+                ),
+                "target_mean_soft_degree": float(
+                    refined_output["target_mean_soft_degree"].item()
+                ),
+                "refined_mean_soft_degree": float(
+                    refined_output["refined_mean_soft_degree"].item()
+                ),
+                "calibration_bias": float(
+                    refined_output["calibration_bias"].item()
+                ),
+                "initial": _ranking_metrics(labels, initial_scores),
+                "refined": _ranking_metrics(labels, refined_scores),
+            }
+        )
+
+    validation_initial_threshold = _select_global_threshold(initial_graph_scores)
+    validation_refined_threshold = _select_global_threshold(refined_graph_scores)
+    for record, (labels, initial_scores), (_, refined_scores) in zip(
+        records,
+        initial_graph_scores,
+        refined_graph_scores,
+    ):
+        record["initial"].update(
+            _threshold_metrics(
+                labels,
+                initial_scores,
+                validation_initial_threshold,
+            )
+        )
+        record["refined"].update(
+            _threshold_metrics(
+                labels,
+                refined_scores,
+                validation_refined_threshold,
+            )
+        )
+
+    by_dynamics = {
+        dynamics: _aggregate(
+            [record for record in records if record["dynamics"] == dynamics]
+        )
+        for dynamics in DYNAMICS_FIELDS
+    }
+    graph_families = sorted({str(record["graph_family"]) for record in records})
+    by_graph_family = {
+        family: _aggregate(
+            [record for record in records if record["graph_family"] == family]
+        )
+        for family in graph_families
+    }
+    macro_dynamics_bce = float(
+        np.mean([values["dynamics_bce"] for values in by_dynamics.values()])
+    )
+    return {
+        "validation_initial_threshold": validation_initial_threshold,
+        "validation_refined_threshold": validation_refined_threshold,
+        "macro_dynamics_bce": macro_dynamics_bce,
+        "overall": _aggregate(records),
+        "by_dynamics": by_dynamics,
+        "by_graph_family": by_graph_family,
+    }
+
+
+def _checkpoint(
+    epoch: int,
+    refiner: SharedLargeGraphRefiner,
+    temporal_encoder: torch.nn.Module,
+    gcn: SharedOneLayerGCN,
+    optimizer_refiner: torch.optim.Optimizer,
+    optimizer_dynamics: torch.optim.Optimizer,
+    configuration: dict[str, Any],
+    validation: dict[str, Any],
+    warmup_dynamics_loss: float,
+    dynamics_loss: float,
+    refiner_loss: float,
+) -> dict[str, Any]:
+    return {
+        "model_version": MODEL_VERSION,
+        "epoch": epoch,
+        "shared_refiner_state_dict": refiner.state_dict(),
+        "temporal_encoder_state_dict": temporal_encoder.state_dict(),
+        "one_layer_gcn_state_dict": gcn.state_dict(),
+        "optimizer_refiner_state_dict": optimizer_refiner.state_dict(),
+        "optimizer_dynamics_state_dict": optimizer_dynamics.state_dict(),
+        "configuration": configuration,
+        "validation": validation,
+        "warmup_dynamics_loss": warmup_dynamics_loss,
+        "dynamics_loss": dynamics_loss,
+        "refiner_loss": refiner_loss,
+    }
+
+
+def _write_json(path: Path, value: Any) -> None:
+    with path.open("w", encoding="utf-8") as handle:
+        json.dump(value, handle, indent=2, ensure_ascii=False, allow_nan=False)
+
+
+def _write_history(path: Path, rows: list[dict[str, Any]]) -> None:
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def main() -> None:
+    _set_seed(SEED)
+    device = torch.device(DEVICE)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA was requested but is unavailable")
+    if TEMPORAL_BACKBONE == "tcn":
+        temporal_encoder = SharedDynamicsTCN(**TCN_CONFIG).to(device)
+        temporal_encoder_config = dict(TCN_CONFIG)
+        output_dir = PROJECT_ROOT / "runs" / "large_refinement_tcn"
+    elif TEMPORAL_BACKBONE == "cfc":
+        temporal_encoder = SharedDynamicsCfC(**CFC_CONFIG).to(device)
+        temporal_encoder_config = dict(CFC_CONFIG)
+        output_dir = PROJECT_ROOT / "runs" / "large_refinement_cfc"
+    else:
+        raise ValueError("TEMPORAL_BACKBONE must be 'tcn' or 'cfc'")
+
+    train_dataset = LargeDiscreteDynamicsDataset(
+        split="train",
+        data_root=DATA_ROOT,
+        support_observation_budget=INITIALIZER_OBSERVATION_BUDGET,
+        query_observation_budget=DYNAMICS_OBSERVATION_BUDGET,
+        source_num_nodes_filter=SOURCE_NUM_NODES_FILTER,
+    )
+    validation_dataset = LargeDiscreteDynamicsDataset(
+        split="validation",
+        data_root=DATA_ROOT,
+        support_observation_budget=INITIALIZER_OBSERVATION_BUDGET,
+        query_observation_budget=DYNAMICS_OBSERVATION_BUDGET,
+        source_num_nodes_filter=SOURCE_NUM_NODES_FILTER,
+    )
+    for dataset in (train_dataset, validation_dataset):
+        if dataset.num_steps_per_rollout != NUM_STEPS_PER_ROLLOUT:
+            raise ValueError("large training requires 10 transitions per rollout")
+        if dataset.selected_support_rollouts != SELECTED_SUPPORT_ROLLOUTS:
+            raise ValueError("large training requires 100 support rollouts")
+        if dataset.selected_query_rollouts != SELECTED_QUERY_ROLLOUTS:
+            raise ValueError("large training requires 100 query rollouts")
+    if train_dataset.graph_count != 100 or len(train_dataset) != 400:
+        raise ValueError(
+            "source500 training requires 100 graphs x 4 dynamics = 400 samples"
+        )
+
+    train_indices = list(range(len(train_dataset)))
+    output_dir.mkdir(parents=True, exist_ok=True)
+    refiner = SharedLargeGraphRefiner(**REFINER_CONFIG).to(device)
+    one_layer_gcn = SharedOneLayerGCN(**GCN_CONFIG).to(device)
+    optimizer_refiner = torch.optim.AdamW(
+        refiner.parameters(),
+        lr=LR_REFINER,
+        weight_decay=WEIGHT_DECAY,
+    )
+    optimizer_dynamics = torch.optim.AdamW(
+        list(temporal_encoder.parameters()) + list(one_layer_gcn.parameters()),
+        lr=LR_DYNAMICS,
+        weight_decay=WEIGHT_DECAY,
+    )
+    configuration: dict[str, Any] = {
+        "model_version": MODEL_VERSION,
+        "temporal_backbone": TEMPORAL_BACKBONE,
+        "temporal_encoder_config": temporal_encoder_config,
+        "gcn_config": dict(GCN_CONFIG),
+        "refiner_config": dict(REFINER_CONFIG),
+        "data_root": str(DATA_ROOT.resolve()),
+        "source_num_nodes_filter": SOURCE_NUM_NODES_FILTER,
+        "kernel_checkpoint": str(KERNEL_CHECKPOINT.resolve()),
+        "kernel_model_version": KERNEL_MODEL_VERSION,
+        "kernel_scales": list(KERNEL_SCALES),
+        "initializer_observation_budget": INITIALIZER_OBSERVATION_BUDGET,
+        "dynamics_observation_budget": DYNAMICS_OBSERVATION_BUDGET,
+        "selected_support_rollouts": SELECTED_SUPPORT_ROLLOUTS,
+        "selected_query_rollouts": SELECTED_QUERY_ROLLOUTS,
+        "num_steps_per_rollout": NUM_STEPS_PER_ROLLOUT,
+        "support_query_disjoint": True,
+        "training_objective": "dynamics_bce_only",
+        "dynamics_labels_used_for_training": False,
+        "training_dynamics_mode": "mixed_blind",
+        "warmup_steps": WARMUP_STEPS,
+        "cycles": CYCLES,
+        "refiner_steps": REFINER_STEPS,
+        "dynamics_steps": DYNAMICS_STEPS,
+        "lr_refiner": LR_REFINER,
+        "lr_dynamics": LR_DYNAMICS,
+        "weight_decay": WEIGHT_DECAY,
+        "calibration_steps": SharedLargeGraphRefiner.CALIBRATION_STEPS,
+        "calibration_step_size": SharedLargeGraphRefiner.CALIBRATION_STEP_SIZE,
+        "validation_initial_threshold": None,
+        "validation_refined_threshold": None,
+    }
+
+    warmup_loss = warmup_dynamics_predictor(
+        refiner,
+        temporal_encoder,
+        one_layer_gcn,
+        train_dataset,
+        train_indices,
+        optimizer_dynamics,
+        device,
+        WARMUP_STEPS,
+    )
+    history: list[dict[str, Any]] = []
+    best_validation_dynamics_bce = float("inf")
+    for epoch in range(1, CYCLES + 1):
+        refiner_loss = train_refiner_phase(
+            refiner,
+            temporal_encoder,
+            one_layer_gcn,
+            train_dataset,
+            train_indices,
+            optimizer_refiner,
+            device,
+            REFINER_STEPS,
+        )
+        dynamics_loss = train_dynamics_phase(
+            refiner,
+            temporal_encoder,
+            one_layer_gcn,
+            train_dataset,
+            train_indices,
+            optimizer_dynamics,
+            device,
+            DYNAMICS_STEPS,
+        )
+        validation = validate(
+            refiner,
+            temporal_encoder,
+            one_layer_gcn,
+            validation_dataset,
+            device,
+        )
+        configuration["validation_initial_threshold"] = validation[
+            "validation_initial_threshold"
+        ]
+        configuration["validation_refined_threshold"] = validation[
+            "validation_refined_threshold"
+        ]
+        _write_json(output_dir / "config.json", configuration)
+        history.append(
+            {
+                "epoch": epoch,
+                "refiner_loss": refiner_loss,
+                "dynamics_loss": dynamics_loss,
+                "validation_macro_dynamics_bce": validation[
+                    "macro_dynamics_bce"
+                ],
+                "validation_next_step_accuracy": validation["overall"][
+                    "next_step_accuracy"
+                ],
+                "validation_initial_threshold": validation[
+                    "validation_initial_threshold"
+                ],
+                "validation_refined_threshold": validation[
+                    "validation_refined_threshold"
+                ],
+            }
+        )
+        _write_history(output_dir / "history.csv", history)
+        checkpoint = _checkpoint(
+            epoch,
+            refiner,
+            temporal_encoder,
+            one_layer_gcn,
+            optimizer_refiner,
+            optimizer_dynamics,
+            dict(configuration),
+            validation,
+            warmup_loss,
+            dynamics_loss,
+            refiner_loss,
+        )
+        torch.save(checkpoint, output_dir / "last.pt")
+        validation_score = validation["macro_dynamics_bce"]
+        if validation_score < best_validation_dynamics_bce:
+            best_validation_dynamics_bce = validation_score
+            torch.save(checkpoint, output_dir / "best.pt")
+        print(
+            f"Cycle {epoch:03d}/{CYCLES:03d} | "
+            f"refiner={refiner_loss:.6f} | dynamics={dynamics_loss:.6f} | "
+            f"validation macro dynamics BCE={validation_score:.6f}"
+        )
+
+
+if __name__ == "__main__":
+    main()

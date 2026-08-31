@@ -1,0 +1,344 @@
+"""Evaluate a refactored large model with validation-selected thresholds."""
+
+from __future__ import annotations
+
+import csv
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from sklearn.metrics import (
+    auc,
+    average_precision_score,
+    f1_score,
+    jaccard_score,
+    precision_recall_curve,
+    roc_auc_score,
+)
+from tqdm import tqdm
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from data_loading.initialization_cache import load_initialization_cache  # noqa: E402
+from data_loading.large_dynamics import LargeDiscreteDynamicsDataset  # noqa: E402
+from data_loading.structural import DYNAMICS_FIELDS  # noqa: E402
+from modeling.dynamics import (  # noqa: E402
+    SharedDynamicsCfC,
+    SharedDynamicsTCN,
+    SharedOneLayerGCN,
+    dynamics_prediction_loss,
+    next_step_accuracy,
+)
+from modeling.large_refiner import SharedLargeGraphRefiner  # noqa: E402
+
+
+DATA_ROOT = PROJECT_ROOT / "data_generation" / "data" / "v3_large_source"
+INITIALIZATION_CACHE_ROOT = (
+    PROJECT_ROOT
+    / "runs"
+    / "large_alternating_refinement"
+    / "initialization_cache"
+)
+CHECKPOINT_PATH = PROJECT_ROOT / "runs" / "large_refinement_cfc" / "best.pt"
+OUTPUT_ROOT = CHECKPOINT_PATH.parent / "evaluation"
+DEVICE = "cuda:3"
+MODEL_VERSION = "large_shared_refiner_temporal_gcn_v4_kernel"
+INITIALIZER_OBSERVATION_BUDGET = 1000
+DYNAMICS_OBSERVATION_BUDGET = 1000
+EVALUATION_TARGETS = (
+    ("n500", "test_iid", 500),
+    ("n100", "test_n100", 100),
+)
+
+
+def _edge_metrics(
+    adjacency: torch.Tensor,
+    soft_adjacency: torch.Tensor,
+    threshold: float,
+) -> dict[str, float | None]:
+    num_nodes = int(adjacency.shape[0])
+    upper = torch.triu_indices(num_nodes, num_nodes, offset=1)
+    labels = adjacency[upper[0], upper[1]].detach().cpu().numpy()
+    scores = soft_adjacency[upper[0], upper[1]].detach().cpu().numpy()
+    predictions = (scores >= threshold).astype(np.float32)
+    precision, recall, _ = precision_recall_curve(labels, scores)
+    return {
+        "average_precision": float(average_precision_score(labels, scores)),
+        "pr_auc": float(auc(recall[::-1], precision[::-1])),
+        "roc_auc": (
+            float(roc_auc_score(labels, scores))
+            if np.unique(labels).size == 2
+            else None
+        ),
+        "f1": float(f1_score(labels, predictions, zero_division=0)),
+        "jaccard": float(jaccard_score(labels, predictions, zero_division=0)),
+        "true_density": float(labels.mean()),
+        "predicted_density": float(predictions.mean()),
+    }
+
+
+def _mean_optional(values: list[float | None]) -> float | None:
+    retained = [value for value in values if value is not None]
+    return float(np.mean(retained)) if retained else None
+
+
+def _aggregate(records: list[dict[str, Any]]) -> dict[str, Any]:
+    scalar_fields = (
+        "dynamics_bce",
+        "next_step_accuracy",
+        "alpha",
+        "delta_log_degree",
+        "degree_scale",
+        "initial_mean_soft_degree",
+        "target_mean_soft_degree",
+        "refined_mean_soft_degree",
+        "calibration_bias",
+    )
+    structural_fields = (
+        "average_precision",
+        "pr_auc",
+        "roc_auc",
+        "f1",
+        "jaccard",
+        "true_density",
+        "predicted_density",
+    )
+    return {
+        "sample_count": len(records),
+        **{
+            field: float(np.mean([record[field] for record in records]))
+            for field in scalar_fields
+        },
+        "initial": {
+            field: _mean_optional(
+                [record[f"initial_{field}"] for record in records]
+            )
+            for field in structural_fields
+        },
+        "refined": {
+            field: _mean_optional(
+                [record[f"refined_{field}"] for record in records]
+            )
+            for field in structural_fields
+        },
+    }
+
+
+def _write_json(path: Path, value: Any) -> None:
+    with path.open("w", encoding="utf-8") as handle:
+        json.dump(value, handle, indent=2, ensure_ascii=False, allow_nan=False)
+
+
+def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _evaluate_target(
+    name: str,
+    split: str,
+    source_num_nodes_filter: int,
+    checkpoint: dict[str, Any],
+    refiner: SharedLargeGraphRefiner,
+    temporal_encoder: torch.nn.Module,
+    gcn: SharedOneLayerGCN,
+    device: torch.device,
+) -> None:
+    configuration = checkpoint["configuration"]
+    initial_threshold = float(configuration["validation_initial_threshold"])
+    refined_threshold = float(configuration["validation_refined_threshold"])
+    kernel_checkpoint = Path(configuration["kernel_checkpoint"])
+    dataset = LargeDiscreteDynamicsDataset(
+        split=split,
+        data_root=DATA_ROOT,
+        support_observation_budget=INITIALIZER_OBSERVATION_BUDGET,
+        query_observation_budget=DYNAMICS_OBSERVATION_BUDGET,
+        source_num_nodes_filter=source_num_nodes_filter,
+    )
+    records: list[dict[str, Any]] = []
+    progress = tqdm(
+        range(len(dataset)),
+        desc=f"Evaluate {name}",
+        ncols=120,
+        dynamic_ncols=False,
+        ascii=True,
+        leave=True,
+    )
+    for sample_index in progress:
+        metadata = dataset.sample_metadata(sample_index)
+        values = {
+            field: value.to(device)
+            for field, value in load_initialization_cache(
+                INITIALIZATION_CACHE_ROOT,
+                dataset,
+                sample_index,
+                kernel_checkpoint,
+            ).items()
+        }
+        query_x = dataset.load_query_x(sample_index).to(device)
+        adjacency = dataset.load_adjacency(sample_index).to(device)
+        with torch.no_grad():
+            initial_adjacency = torch.sigmoid(values["initial_logits"])
+            diagonal = torch.eye(
+                int(initial_adjacency.shape[0]),
+                dtype=torch.bool,
+                device=device,
+            )
+            initial_adjacency = initial_adjacency.masked_fill(diagonal, 0.0)
+            refined_output = refiner(
+                values["z10"],
+                values["z15"],
+                values["z20"],
+                values["lagged_correlation"],
+            )
+            prediction_logits = gcn(
+                temporal_encoder(query_x),
+                refined_output["adjacency"],
+            )
+            dynamics_bce = dynamics_prediction_loss(prediction_logits, query_x)
+            accuracy = next_step_accuracy(prediction_logits, query_x)
+        initial_metrics = _edge_metrics(
+            adjacency,
+            initial_adjacency,
+            initial_threshold,
+        )
+        refined_metrics = _edge_metrics(
+            adjacency,
+            refined_output["adjacency"],
+            refined_threshold,
+        )
+        records.append(
+            {
+                **metadata,
+                "dynamics_bce": float(dynamics_bce.item()),
+                "next_step_accuracy": float(accuracy.item()),
+                "alpha": float(refined_output["alpha"].item()),
+                "delta_log_degree": float(
+                    refined_output["delta_log_degree"].item()
+                ),
+                "degree_scale": float(refined_output["degree_scale"].item()),
+                "initial_mean_soft_degree": float(
+                    refined_output["initial_mean_soft_degree"].item()
+                ),
+                "target_mean_soft_degree": float(
+                    refined_output["target_mean_soft_degree"].item()
+                ),
+                "refined_mean_soft_degree": float(
+                    refined_output["refined_mean_soft_degree"].item()
+                ),
+                "calibration_bias": float(
+                    refined_output["calibration_bias"].item()
+                ),
+                **{
+                    f"initial_{field}": value
+                    for field, value in initial_metrics.items()
+                },
+                **{
+                    f"refined_{field}": value
+                    for field, value in refined_metrics.items()
+                },
+            }
+        )
+
+    graph_families = sorted({str(record["graph_family"]) for record in records})
+    summary = {
+        "overall": _aggregate(records),
+        "by_dynamics": {
+            dynamics: _aggregate(
+                [record for record in records if record["dynamics"] == dynamics]
+            )
+            for dynamics in DYNAMICS_FIELDS
+        },
+        "by_graph_family": {
+            family: _aggregate(
+                [
+                    record
+                    for record in records
+                    if record["graph_family"] == family
+                ]
+            )
+            for family in graph_families
+        },
+    }
+    output_dir = OUTPUT_ROOT / name
+    output_dir.mkdir(parents=True, exist_ok=True)
+    _write_json(
+        output_dir / "config.json",
+        {
+            "checkpoint": str(CHECKPOINT_PATH.resolve()),
+            "model_version": checkpoint["model_version"],
+            "split": split,
+            "source_num_nodes_filter": source_num_nodes_filter,
+            "data_root": str(DATA_ROOT.resolve()),
+            "initialization_cache_root": str(INITIALIZATION_CACHE_ROOT.resolve()),
+            "validation_initial_threshold": initial_threshold,
+            "validation_refined_threshold": refined_threshold,
+            "sample_count": len(records),
+        },
+    )
+    _write_csv(output_dir / "per_sample.csv", records)
+    _write_json(output_dir / "summary.json", summary)
+
+
+def main() -> None:
+    device = torch.device(DEVICE)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA was requested but is unavailable")
+    checkpoint = torch.load(CHECKPOINT_PATH, map_location="cpu", weights_only=False)
+    required_fields = (
+        "model_version",
+        "shared_refiner_state_dict",
+        "temporal_encoder_state_dict",
+        "one_layer_gcn_state_dict",
+        "configuration",
+    )
+    for field in required_fields:
+        if field not in checkpoint:
+            raise KeyError(f"checkpoint is missing required key: {field}")
+    if checkpoint["model_version"] != MODEL_VERSION:
+        raise ValueError("evaluate_large.py only supports refactored checkpoints")
+
+    configuration = checkpoint["configuration"]
+    temporal_backbone = configuration["temporal_backbone"]
+    temporal_config = configuration["temporal_encoder_config"]
+    if temporal_backbone == "tcn":
+        temporal_encoder = SharedDynamicsTCN(**temporal_config).to(device)
+    elif temporal_backbone == "cfc":
+        temporal_encoder = SharedDynamicsCfC(**temporal_config).to(device)
+    else:
+        raise ValueError("checkpoint temporal_backbone must be 'tcn' or 'cfc'")
+    refiner = SharedLargeGraphRefiner(**configuration["refiner_config"]).to(device)
+    gcn = SharedOneLayerGCN(**configuration["gcn_config"]).to(device)
+    refiner.load_state_dict(checkpoint["shared_refiner_state_dict"], strict=True)
+    temporal_encoder.load_state_dict(
+        checkpoint["temporal_encoder_state_dict"],
+        strict=True,
+    )
+    gcn.load_state_dict(checkpoint["one_layer_gcn_state_dict"], strict=True)
+    refiner.eval()
+    temporal_encoder.eval()
+    gcn.eval()
+
+    for name, split, source_num_nodes_filter in EVALUATION_TARGETS:
+        _evaluate_target(
+            name,
+            split,
+            source_num_nodes_filter,
+            checkpoint,
+            refiner,
+            temporal_encoder,
+            gcn,
+            device,
+        )
+
+
+if __name__ == "__main__":
+    main()

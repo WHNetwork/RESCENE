@@ -40,7 +40,8 @@ from data_generation.v2_dataset_generator import (  # noqa: E402
 
 
 DATASET_VERSION = "v3_large_source_patch_kernel"
-DEFAULT_OUTPUT_DIR = Path("data_generation/data/v3_large_source")
+DATA_GENERATION_ROOT = Path(__file__).resolve().parent
+DEFAULT_OUTPUT_DIR = DATA_GENERATION_ROOT / "data" / "v3_large_source"
 DEFAULT_NUM_NODES = 500
 DEFAULT_TRAIN_GRAPHS = 100
 DEFAULT_VAL_GRAPHS = 20
