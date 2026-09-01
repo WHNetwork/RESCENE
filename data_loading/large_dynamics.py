@@ -36,6 +36,13 @@ def _scalar_int64(value: np.ndarray, field: str) -> int:
     return int(scalar.item())
 
 
+def _scalar_float64(value: np.ndarray, field: str) -> float:
+    scalar = np.asarray(value)
+    if scalar.dtype != np.float64 or scalar.shape != ():
+        raise ValueError(f"{field} must be a scalar float64")
+    return float(scalar.item())
+
+
 def _validate_disjoint_pools(
     data: np.lib.npyio.NpzFile,
     dynamics: str,
@@ -156,7 +163,7 @@ class LargeDiscreteDynamicsDataset:
         manifest_paths = manifest[split]
         if len(manifest_paths) != len(set(manifest_paths)):
             raise ValueError(f"manifest split {split!r} contains duplicate paths")
-        graph_records: list[dict[str, int | str]] = []
+        graph_records: list[dict[str, float | int | str]] = []
         num_steps_values: set[int] = set()
         for relative_path in manifest_paths:
             if not isinstance(relative_path, str):
@@ -178,6 +185,11 @@ class LargeDiscreteDynamicsDataset:
                     "permutation_seed",
                     "pair_id",
                     "replicate_id",
+                    "actual_num_edges",
+                    "actual_mean_degree",
+                    "edge_density",
+                    "degree_variance",
+                    "maximum_degree",
                     "threshold_parameter_seed",
                     "threshold_trajectory_seed",
                     "voter_parameter_seed",
@@ -208,7 +220,7 @@ class LargeDiscreteDynamicsDataset:
                 )
                 num_steps = _scalar_int64(data["num_steps"], "num_steps")
                 graph_family = _scalar_string(data["graph_family"], "graph_family")
-                base_record: dict[str, int | str] = {
+                base_record: dict[str, float | int | str] = {
                     "relative_path": relative_path,
                     "dataset_version": dataset_version,
                     "dataset_seed": dataset_seed,
@@ -229,6 +241,26 @@ class LargeDiscreteDynamicsDataset:
                     "replicate_id": _scalar_int64(
                         data["replicate_id"],
                         "replicate_id",
+                    ),
+                    "actual_num_edges": _scalar_int64(
+                        data["actual_num_edges"],
+                        "actual_num_edges",
+                    ),
+                    "actual_mean_degree": _scalar_float64(
+                        data["actual_mean_degree"],
+                        "actual_mean_degree",
+                    ),
+                    "edge_density": _scalar_float64(
+                        data["edge_density"],
+                        "edge_density",
+                    ),
+                    "degree_variance": _scalar_float64(
+                        data["degree_variance"],
+                        "degree_variance",
+                    ),
+                    "maximum_degree": _scalar_int64(
+                        data["maximum_degree"],
+                        "maximum_degree",
                     ),
                 }
                 seed_metadata = {
@@ -313,7 +345,7 @@ class LargeDiscreteDynamicsDataset:
     def __len__(self) -> int:
         return len(self.samples)
 
-    def _record(self, sample_index: int) -> dict[str, int | str]:
+    def _record(self, sample_index: int) -> dict[str, float | int | str]:
         if not isinstance(sample_index, int):
             raise TypeError("sample_index must be an integer")
         if sample_index < 0 or sample_index >= len(self.samples):
@@ -365,6 +397,9 @@ class LargeDiscreteDynamicsDataset:
         _validate_adjacency(adjacency, num_nodes, expected_num_nodes)
         return torch.from_numpy(adjacency.astype(np.float32))
 
-    def sample_metadata(self, sample_index: int) -> dict[str, int | str]:
+    def sample_metadata(
+        self,
+        sample_index: int,
+    ) -> dict[str, float | int | str]:
         """Return plain identifying metadata without loading trajectory arrays."""
         return dict(self._record(sample_index))

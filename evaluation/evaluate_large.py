@@ -253,14 +253,40 @@ def _evaluate_target(
         )
 
     graph_families = sorted({str(record["graph_family"]) for record in records})
+    graph_records = list(
+        {
+            str(record["relative_path"]): record
+            for record in records
+        }.values()
+    )
+    actual_num_nodes = [int(record["num_nodes"]) for record in graph_records]
+    actual_mean_degrees = [
+        float(record["actual_mean_degree"])
+        for record in graph_records
+    ]
+    edge_densities = [float(record["edge_density"]) for record in graph_records]
+    maximum_degrees = [int(record["maximum_degree"]) for record in graph_records]
     summary = {
         "source_num_nodes": source_num_nodes_filter,
         "actual_num_nodes": {
-            "min": min(int(record["num_nodes"]) for record in records),
-            "mean": float(
-                np.mean([int(record["num_nodes"]) for record in records])
-            ),
-            "max": max(int(record["num_nodes"]) for record in records),
+            "min": min(actual_num_nodes),
+            "mean": float(np.mean(actual_num_nodes)),
+            "max": max(actual_num_nodes),
+        },
+        "actual_mean_degree": {
+            "min": min(actual_mean_degrees),
+            "mean": float(np.mean(actual_mean_degrees)),
+            "max": max(actual_mean_degrees),
+        },
+        "edge_density": {
+            "min": min(edge_densities),
+            "mean": float(np.mean(edge_densities)),
+            "max": max(edge_densities),
+        },
+        "maximum_degree": {
+            "min": min(maximum_degrees),
+            "mean": float(np.mean(maximum_degrees)),
+            "max": max(maximum_degrees),
         },
         "overall": _aggregate(records),
         "by_dynamics": {
