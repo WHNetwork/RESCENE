@@ -12,7 +12,7 @@ import torch
 from data_loading.large_dynamics import LargeDiscreteDynamicsDataset
 
 
-KERNEL_MODEL_VERSION = "v4_node_time_mean_obs1000"
+KERNEL_MODEL_VERSION = "small_structural_node_time_mean_obs1000"
 KERNEL_SCALES = (10, 15, 20)
 INITIALIZER_OBSERVATION_BUDGET = 1000
 SELECTED_SUPPORT_ROLLOUTS = 100

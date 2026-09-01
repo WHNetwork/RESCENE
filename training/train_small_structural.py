@@ -1,4 +1,4 @@
-"""Train V4 structural inference on the small_discrete dataset."""
+"""Train the small structural predictor on the small_discrete dataset."""
 
 from __future__ import annotations
 
@@ -36,8 +36,8 @@ from data_loading.structural import (  # noqa: E402
     _scalar_int,
     collate_structural_training_batch,
 )
-from modeling.v4_supervised_structural import (  # noqa: E402
-    RESCENEV4SupervisedStructuralModel,
+from modeling.small_structural import (  # noqa: E402
+    RESCENESmallStructuralModel,
 )
 
 
@@ -157,7 +157,7 @@ def _threshold_metrics(
 
 
 def train_one_epoch(
-    model: RESCENEV4SupervisedStructuralModel,
+    model: RESCENESmallStructuralModel,
     loader: DataLoader,
     optimizer: torch.optim.Optimizer,
     device: torch.device,
@@ -189,7 +189,7 @@ def train_one_epoch(
 
 
 def validate(
-    model: RESCENEV4SupervisedStructuralModel,
+    model: RESCENESmallStructuralModel,
     loader: DataLoader,
     device: torch.device,
 ) -> dict[str, float]:
@@ -321,7 +321,7 @@ def _manifest_node_filter_statistics(
 
 
 def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train supervised RESCENE V4.")
+    parser = argparse.ArgumentParser(description="Train small structural predictor.")
     parser.add_argument("--data-root", type=Path, default=DATA_ROOT)
     parser.add_argument(
         "--output-dir",
@@ -329,7 +329,7 @@ def _parse_args() -> argparse.Namespace:
         default=(
             PROJECT_ROOT
             / "runs"
-            / "v4_supervised_structural_obs1000_mean"
+            / "small_structural_obs1000"
         ),
     )
     parser.add_argument(
@@ -416,15 +416,15 @@ def main() -> None:
         collate_fn=collate_structural_training_batch,
         pin_memory=device.type == "cuda",
     )
-    model = RESCENEV4SupervisedStructuralModel(**MODEL_CONFIG).to(device)
+    model = RESCENESmallStructuralModel(**MODEL_CONFIG).to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=LEARNING_RATE,
         weight_decay=WEIGHT_DECAY,
     )
     configuration = {
-        "model_version": "v4_node_time_mean_obs1000",
-        "model_class": "RESCENEV4SupervisedStructuralModel",
+        "model_version": "small_structural_node_time_mean_obs1000",
+        "model_class": "RESCENESmallStructuralModel",
         "dataset_version": DATASET_VERSION,
         "data_root": str(args.data_root.resolve()),
         "train_root": str(args.data_root.resolve()),
@@ -487,8 +487,8 @@ def main() -> None:
         history.append(row)
         _write_history(output_dir / "history.csv", history)
         checkpoint = {
-            "model_version": "v4_node_time_mean_obs1000",
-            "model_class": "RESCENEV4SupervisedStructuralModel",
+            "model_version": "small_structural_node_time_mean_obs1000",
+            "model_class": "RESCENESmallStructuralModel",
             "model_state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "epoch": epoch,

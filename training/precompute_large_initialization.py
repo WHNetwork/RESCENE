@@ -1,4 +1,4 @@
-"""Precompute frozen V4 multiscale initialization for all large-data splits."""
+"""Precompute the frozen small structural predictor for all large-data splits."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ from modeling.multiscale_initializer import (  # noqa: E402
 
 DATA_ROOT = PROJECT_ROOT / "data_generation" / "data" / "large_discrete"
 KERNEL_CHECKPOINT = (
-    PROJECT_ROOT / "runs" / "v4_supervised_structural_obs1000_mean" / "best.pt"
+    PROJECT_ROOT / "runs" / "small_structural_obs1000" / "best.pt"
 )
 CACHE_ROOT = (
     PROJECT_ROOT

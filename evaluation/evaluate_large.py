@@ -47,11 +47,11 @@ INITIALIZATION_CACHE_ROOT = (
 )
 CHECKPOINT_PATH = PROJECT_ROOT / "runs" / "large_refinement_cfc" / "best.pt"
 KERNEL_CHECKPOINT = (
-    PROJECT_ROOT / "runs" / "v4_supervised_structural_obs1000_mean" / "best.pt"
+    PROJECT_ROOT / "runs" / "small_structural_obs1000" / "best.pt"
 )
 OUTPUT_ROOT = CHECKPOINT_PATH.parent / "evaluation"
 DEVICE = "cuda:3"
-MODEL_VERSION = "large_shared_refiner_temporal_gcn_v4_kernel"
+MODEL_VERSION = "large_shared_refiner_temporal_gcn_small_kernel"
 INITIALIZER_OBSERVATION_BUDGET = 1000
 DYNAMICS_OBSERVATION_BUDGET = 1000
 EVALUATION_TARGETS = (

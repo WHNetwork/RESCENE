@@ -1,4 +1,4 @@
-"""Evaluate the final V4 structural checkpoint on small_discrete test data."""
+"""Evaluate the final small structural checkpoint on small_discrete test data."""
 
 from __future__ import annotations
 
@@ -32,14 +32,14 @@ from data_loading.structural import (  # noqa: E402
     TrainingSameNodeCountBatchSampler,
     collate_structural_training_batch,
 )
-from modeling.v4_supervised_structural import (  # noqa: E402
-    RESCENEV4SupervisedStructuralModel,
+from modeling.small_structural import (  # noqa: E402
+    RESCENESmallStructuralModel,
 )
 
 
 DATA_ROOT = PROJECT_ROOT / "data_generation" / "data" / "small_discrete"
 CHECKPOINT_PATH = (
-    PROJECT_ROOT / "runs" / "v4_supervised_structural_obs1000_mean" / "best.pt"
+    PROJECT_ROOT / "runs" / "small_structural_obs1000" / "best.pt"
 )
 OUTPUT_DIR = CHECKPOINT_PATH.parent / "evaluation_test"
 SPLIT = "test"
@@ -145,9 +145,11 @@ def main() -> None:
         sampling_seed=SEED,
     )
     if dataset.selected_rollouts != SELECTED_ROLLOUTS:
-        raise ValueError("V4 test evaluation requires 100 query rollouts")
+        raise ValueError("small structural test evaluation requires 100 query rollouts")
     if dataset.num_steps_per_rollout != NUM_STEPS_PER_ROLLOUT:
-        raise ValueError("V4 test evaluation requires 10 transitions per rollout")
+        raise ValueError(
+            "small structural test evaluation requires 10 transitions per rollout"
+        )
     graph_metadata = _graph_metadata(dataset)
     loader = DataLoader(
         dataset,
@@ -161,7 +163,7 @@ def main() -> None:
         pin_memory=device.type == "cuda",
     )
 
-    model = RESCENEV4SupervisedStructuralModel(
+    model = RESCENESmallStructuralModel(
         **dict(checkpoint["model_config"])
     ).to(device)
     model.load_state_dict(checkpoint["model_state_dict"], strict=True)
@@ -170,7 +172,7 @@ def main() -> None:
     records: list[dict[str, Any]] = []
     progress = tqdm(
         loader,
-        desc="Evaluate V4 structural test",
+        desc="Evaluate small structural test",
         ncols=120,
         dynamic_ncols=False,
         ascii=True,

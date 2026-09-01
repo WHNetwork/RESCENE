@@ -49,7 +49,7 @@ from modeling.large_refiner import SharedLargeGraphRefiner  # noqa: E402
 SEED = 42
 DATA_ROOT = PROJECT_ROOT / "data_generation" / "data" / "large_discrete"
 KERNEL_CHECKPOINT = (
-    PROJECT_ROOT / "runs" / "v4_supervised_structural_obs1000_mean" / "best.pt"
+    PROJECT_ROOT / "runs" / "small_structural_obs1000" / "best.pt"
 )
 INITIALIZATION_CACHE_ROOT = (
     PROJECT_ROOT
@@ -91,7 +91,7 @@ REFINER_CONFIG = {
     "head_hidden_dim": 128,
     "dropout": 0.0,
 }
-MODEL_VERSION = "large_shared_refiner_temporal_gcn_v4_kernel"
+MODEL_VERSION = "large_shared_refiner_temporal_gcn_small_kernel"
 
 
 def _set_seed(seed: int) -> None:

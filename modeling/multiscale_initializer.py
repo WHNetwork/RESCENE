@@ -1,4 +1,4 @@
-"""Frozen full-coverage multiscale initialization with the V4 kernel."""
+"""Frozen full-coverage multiscale initialization with the small structural kernel."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from typing import Any
 import torch
 from torch import nn
 
-from modeling.v4_supervised_structural import RESCENEV4SupervisedStructuralModel
+from modeling.small_structural import RESCENESmallStructuralModel
 
 
 DEFAULT_SCALES = (10, 15, 20)
@@ -142,7 +142,7 @@ def build_full_coverage_windows(
 
 
 class FrozenMultiscaleKernelInitializer(nn.Module):
-    """Run one permanently frozen V4 kernel over all three window scales."""
+    """Run one permanently frozen small structural kernel over all window scales."""
 
     def __init__(
         self,
@@ -156,7 +156,7 @@ class FrozenMultiscaleKernelInitializer(nn.Module):
         if tuple(scales) != DEFAULT_SCALES:
             raise ValueError(f"scales must be {DEFAULT_SCALES}")
         self.scales = tuple(scales)
-        self.kernel = RESCENEV4SupervisedStructuralModel(**small_model_config)
+        self.kernel = RESCENESmallStructuralModel(**small_model_config)
         self.kernel.load_state_dict(pretrained_state_dict, strict=True)
         self.kernel.requires_grad_(False)
         self.kernel.eval()

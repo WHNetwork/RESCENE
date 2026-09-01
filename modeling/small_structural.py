@@ -1,4 +1,4 @@
-"""V4 supervised structural inference with node-first attention."""
+"""Small structural prediction with node-first attention."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from modeling.components import (
 )
 
 
-class RESCENEV4SupervisedStructuralModel(nn.Module):
+class RESCENESmallStructuralModel(nn.Module):
     """Predict structure with node-first attention and mean pair aggregation."""
 
     def __init__(
