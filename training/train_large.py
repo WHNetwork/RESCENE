@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 import random
@@ -549,22 +550,41 @@ def _write_history(path: Path, rows: list[dict[str, Any]]) -> None:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--backbone",
+        choices=["tcn", "cfc"],
+        default=TEMPORAL_BACKBONE,
+    )
+    parser.add_argument("--refiner-steps", type=int, default=REFINER_STEPS)
+    parser.add_argument("--dynamics-steps", type=int, default=DYNAMICS_STEPS)
+    parser.add_argument("--cycles", type=int, default=CYCLES)
+    parser.add_argument("--device", default=DEVICE)
+    args = parser.parse_args()
+
     _set_seed(SEED)
-    device = torch.device(DEVICE)
+    device = torch.device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested but is unavailable")
     refiner = SharedLargeGraphRefiner(**REFINER_CONFIG).to(device)
-    if TEMPORAL_BACKBONE == "tcn":
+    if args.backbone == "tcn":
         temporal_encoder = SharedDynamicsTCN(**TCN_CONFIG).to(device)
         temporal_encoder_config = dict(TCN_CONFIG)
-        output_dir = PROJECT_ROOT / "runs" / "large_refinement_tcn"
-    elif TEMPORAL_BACKBONE == "cfc":
+    else:
         temporal_encoder = SharedDynamicsCfC(**CFC_CONFIG).to(device)
         temporal_encoder_config = dict(CFC_CONFIG)
-        output_dir = PROJECT_ROOT / "runs" / "large_refinement_cfc"
-    else:
-        raise ValueError("TEMPORAL_BACKBONE must be 'tcn' or 'cfc'")
+    output_dir = PROJECT_ROOT / "runs" / (
+        f"large_{args.backbone}_r{args.refiner_steps}_"
+        f"d{args.dynamics_steps}_c{args.cycles}"
+    )
     one_layer_gcn = SharedOneLayerGCN(**GCN_CONFIG).to(device)
+
+    print(f"backbone: {args.backbone}")
+    print(f"refiner_steps: {args.refiner_steps}")
+    print(f"dynamics_steps: {args.dynamics_steps}")
+    print(f"cycles: {args.cycles}")
+    print(f"device: {args.device}")
+    print(f"output_dir: {output_dir}")
 
     train_dataset = LargeDiscreteDynamicsDataset(
         split="train",
@@ -611,8 +631,9 @@ def main() -> None:
     configuration: dict[str, Any] = {
         "model_version": MODEL_VERSION,
         "seed": SEED,
+        "device": args.device,
         "dataset_version": DATASET_VERSION,
-        "temporal_backbone": TEMPORAL_BACKBONE,
+        "temporal_backbone": args.backbone,
         "temporal_encoder_config": temporal_encoder_config,
         "gcn_config": dict(GCN_CONFIG),
         "refiner_config": dict(REFINER_CONFIG),
@@ -635,9 +656,9 @@ def main() -> None:
         "dynamics_labels_used_for_training": False,
         "training_dynamics_mode": "mixed_blind",
         "warmup_steps": WARMUP_STEPS,
-        "cycles": CYCLES,
-        "refiner_steps": REFINER_STEPS,
-        "dynamics_steps": DYNAMICS_STEPS,
+        "cycles": args.cycles,
+        "refiner_steps": args.refiner_steps,
+        "dynamics_steps": args.dynamics_steps,
         "lr_refiner": LR_REFINER,
         "lr_dynamics": LR_DYNAMICS,
         "weight_decay": WEIGHT_DECAY,
@@ -659,7 +680,7 @@ def main() -> None:
     )
     history: list[dict[str, Any]] = []
     best_validation_dynamics_bce = float("inf")
-    for epoch in range(1, CYCLES + 1):
+    for epoch in range(1, args.cycles + 1):
         refiner_loss = train_refiner_phase(
             refiner,
             temporal_encoder,
@@ -668,7 +689,7 @@ def main() -> None:
             train_indices,
             optimizer_refiner,
             device,
-            REFINER_STEPS,
+            args.refiner_steps,
         )
         dynamics_loss = train_dynamics_phase(
             refiner,
@@ -678,7 +699,7 @@ def main() -> None:
             train_indices,
             optimizer_dynamics,
             device,
-            DYNAMICS_STEPS,
+            args.dynamics_steps,
         )
         validation = validate(
             refiner,
@@ -775,7 +796,7 @@ def main() -> None:
             best_validation_dynamics_bce = validation_score
             torch.save(checkpoint, output_dir / "best.pt")
         print(
-            f"Cycle {epoch:03d}/{CYCLES:03d} | "
+            f"Cycle {epoch:03d}/{args.cycles:03d} | "
             f"refiner={refiner_loss:.6f} | dynamics={dynamics_loss:.6f} | "
             f"validation macro dynamics BCE={validation_score:.6f}"
         )
