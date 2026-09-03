@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 import sys
@@ -45,11 +46,9 @@ INITIALIZATION_CACHE_ROOT = (
     / "large_alternating_refinement"
     / "initialization_cache"
 )
-CHECKPOINT_PATH = PROJECT_ROOT / "runs" / "large_refinement_cfc" / "best.pt"
 KERNEL_CHECKPOINT = (
     PROJECT_ROOT / "runs" / "small_structural_obs1000" / "best.pt"
 )
-OUTPUT_ROOT = CHECKPOINT_PATH.parent / "evaluation"
 DEVICE = "cuda:3"
 MODEL_VERSION = "large_shared_refiner_temporal_gcn_small_kernel"
 INITIALIZER_OBSERVATION_BUDGET = 1000
@@ -152,6 +151,8 @@ def _evaluate_target(
     split: str,
     source_num_nodes_filter: int,
     checkpoint: dict[str, Any],
+    checkpoint_path: Path,
+    output_root: Path,
     refiner: SharedLargeGraphRefiner,
     temporal_encoder: torch.nn.Module,
     gcn: SharedOneLayerGCN,
@@ -305,12 +306,12 @@ def _evaluate_target(
             for family in graph_families
         },
     }
-    output_dir = OUTPUT_ROOT / name
+    output_dir = output_root / name
     output_dir.mkdir(parents=True, exist_ok=True)
     _write_json(
         output_dir / "config.json",
         {
-            "checkpoint": str(CHECKPOINT_PATH.resolve()),
+            "checkpoint": str(checkpoint_path.resolve()),
             "model_version": checkpoint["model_version"],
             "split": split,
             "source_num_nodes_filter": source_num_nodes_filter,
@@ -325,10 +326,23 @@ def _evaluate_target(
 
 
 def main() -> None:
-    device = torch.device(DEVICE)
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--checkpoint",
+        type=str,
+        default="runs/large_refinement_cfc/best.pt",
+    )
+    parser.add_argument("--device", default=DEVICE)
+    args = parser.parse_args()
+    checkpoint_path = Path(args.checkpoint)
+    if not checkpoint_path.is_absolute():
+        checkpoint_path = PROJECT_ROOT / checkpoint_path
+    output_root = checkpoint_path.parent / "evaluation"
+
+    device = torch.device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested but is unavailable")
-    checkpoint = torch.load(CHECKPOINT_PATH, map_location="cpu", weights_only=False)
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     required_fields = (
         "model_version",
         "shared_refiner_state_dict",
@@ -369,6 +383,8 @@ def main() -> None:
             split,
             source_num_nodes_filter,
             checkpoint,
+            checkpoint_path,
+            output_root,
             refiner,
             temporal_encoder,
             gcn,
