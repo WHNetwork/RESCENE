@@ -158,8 +158,7 @@ def _evaluate_target(
     device: torch.device,
 ) -> None:
     configuration = checkpoint["configuration"]
-    initial_threshold = float(configuration["validation_initial_threshold"])
-    refined_threshold = float(configuration["validation_refined_threshold"])
+    validation_threshold = float(configuration["validation_threshold"])
     dataset = LargeDiscreteDynamicsDataset(
         split=split,
         data_root=DATA_ROOT,
@@ -212,12 +211,12 @@ def _evaluate_target(
         initial_metrics = _edge_metrics(
             adjacency,
             initial_adjacency,
-            initial_threshold,
+            validation_threshold,
         )
         refined_metrics = _edge_metrics(
             adjacency,
             refined_output["adjacency"],
-            refined_threshold,
+            validation_threshold,
         )
         records.append(
             {
@@ -317,8 +316,7 @@ def _evaluate_target(
             "source_num_nodes_filter": source_num_nodes_filter,
             "data_root": str(DATA_ROOT.resolve()),
             "initialization_cache_root": str(INITIALIZATION_CACHE_ROOT.resolve()),
-            "validation_initial_threshold": initial_threshold,
-            "validation_refined_threshold": refined_threshold,
+            "validation_threshold": validation_threshold,
             "sample_count": len(records),
         },
     )

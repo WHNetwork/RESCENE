@@ -460,8 +460,7 @@ def validate(
             }
         )
 
-    validation_initial_threshold = _select_global_threshold(initial_graph_scores)
-    validation_refined_threshold = _select_global_threshold(refined_graph_scores)
+    validation_threshold = _select_global_threshold(refined_graph_scores)
     for record, (labels, initial_scores), (_, refined_scores) in zip(
         records,
         initial_graph_scores,
@@ -471,14 +470,14 @@ def validate(
             _threshold_metrics(
                 labels,
                 initial_scores,
-                validation_initial_threshold,
+                validation_threshold,
             )
         )
         record["refined"].update(
             _threshold_metrics(
                 labels,
                 refined_scores,
-                validation_refined_threshold,
+                validation_threshold,
             )
         )
 
@@ -499,8 +498,7 @@ def validate(
         np.mean([values["dynamics_bce"] for values in by_dynamics.values()])
     )
     return {
-        "validation_initial_threshold": validation_initial_threshold,
-        "validation_refined_threshold": validation_refined_threshold,
+        "validation_threshold": validation_threshold,
         "macro_dynamics_bce": macro_dynamics_bce,
         "overall": _aggregate(records),
         "by_dynamics": by_dynamics,
@@ -664,8 +662,7 @@ def main() -> None:
         "weight_decay": WEIGHT_DECAY,
         "calibration_steps": SharedLargeGraphRefiner.CALIBRATION_STEPS,
         "calibration_step_size": SharedLargeGraphRefiner.CALIBRATION_STEP_SIZE,
-        "validation_initial_threshold": None,
-        "validation_refined_threshold": None,
+        "validation_threshold": None,
     }
 
     warmup_loss = warmup_dynamics_predictor(
@@ -708,11 +705,8 @@ def main() -> None:
             validation_dataset,
             device,
         )
-        configuration["validation_initial_threshold"] = validation[
-            "validation_initial_threshold"
-        ]
-        configuration["validation_refined_threshold"] = validation[
-            "validation_refined_threshold"
+        configuration["validation_threshold"] = validation[
+            "validation_threshold"
         ]
         _write_json(output_dir / "config.json", configuration)
         overall = validation["overall"]
@@ -729,12 +723,7 @@ def main() -> None:
                 "validation_next_step_accuracy": validation["overall"][
                     "next_step_accuracy"
                 ],
-                "validation_initial_threshold": validation[
-                    "validation_initial_threshold"
-                ],
-                "validation_refined_threshold": validation[
-                    "validation_refined_threshold"
-                ],
+                "validation_threshold": validation["validation_threshold"],
                 "validation_initial_average_precision": initial_metrics[
                     "average_precision"
                 ],
@@ -798,7 +787,8 @@ def main() -> None:
         print(
             f"Cycle {epoch:03d}/{args.cycles:03d} | "
             f"refiner={refiner_loss:.6f} | dynamics={dynamics_loss:.6f} | "
-            f"validation macro dynamics BCE={validation_score:.6f}"
+            f"validation macro dynamics BCE={validation_score:.6f} | "
+            f"threshold={validation['validation_threshold']:.2f}"
         )
 
 
