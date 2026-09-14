@@ -61,6 +61,32 @@ EVALUATION_TARGETS = (
 )
 
 
+def _top_e_metrics(
+    labels: np.ndarray,
+    scores: np.ndarray,
+) -> dict[str, float | None]:
+    num_true_edges = int(labels.sum())
+    if num_true_edges == 0:
+        return {
+            "f1_at_true_edges": None,
+            "jaccard_at_true_edges": None,
+            "top_e_overlap": None,
+        }
+    order = np.argsort(-scores, kind="stable")
+    top_k = order[:num_true_edges]
+    predictions = np.zeros(labels.shape, dtype=bool)
+    predictions[top_k] = True
+    overlap = int(np.count_nonzero(labels[predictions]))
+    overlap_fraction = overlap / num_true_edges
+    return {
+        "f1_at_true_edges": float(overlap_fraction),
+        "jaccard_at_true_edges": float(
+            overlap / (2 * num_true_edges - overlap)
+        ),
+        "top_e_overlap": float(overlap_fraction),
+    }
+
+
 def _edge_metrics(
     adjacency: torch.Tensor,
     soft_adjacency: torch.Tensor,
@@ -82,8 +108,38 @@ def _edge_metrics(
         ),
         "f1": float(f1_score(labels, predictions, zero_division=0)),
         "jaccard": float(jaccard_score(labels, predictions, zero_division=0)),
+        **_top_e_metrics(labels, scores),
         "true_density": float(labels.mean()),
         "predicted_density": float(predictions.mean()),
+    }
+
+
+def _discrete_dynamics_metrics(
+    prediction_logits: torch.Tensor,
+    query_x: torch.Tensor,
+) -> dict[str, float | None]:
+    bce = dynamics_prediction_loss(prediction_logits, query_x)
+    accuracy = next_step_accuracy(prediction_logits, query_x)
+    target = query_x[:, :, 1:, 0].permute(0, 2, 1)
+    probabilities = torch.sigmoid(prediction_logits)
+    predictions = probabilities >= 0.5
+    target_flat = target.detach().cpu().numpy().reshape(-1)
+    probability_flat = probabilities.detach().cpu().numpy().reshape(-1)
+    prediction_flat = predictions.detach().cpu().numpy().reshape(-1)
+    return {
+        "bce": float(bce.item()),
+        "accuracy": float(accuracy.item()),
+        "f1": float(
+            f1_score(target_flat, prediction_flat, zero_division=0)
+        ),
+        "average_precision": float(
+            average_precision_score(target_flat, probability_flat)
+        ),
+        "roc_auc": (
+            float(roc_auc_score(target_flat, probability_flat))
+            if np.unique(target_flat).size == 2
+            else None
+        ),
     }
 
 
@@ -110,14 +166,48 @@ def _aggregate(records: list[dict[str, Any]]) -> dict[str, Any]:
         "roc_auc",
         "f1",
         "jaccard",
+        "f1_at_true_edges",
+        "jaccard_at_true_edges",
+        "top_e_overlap",
         "true_density",
         "predicted_density",
+    )
+    dynamics_fields = (
+        "bce",
+        "accuracy",
+        "f1",
+        "average_precision",
+        "roc_auc",
+    )
+    dynamics_delta_fields = (
+        "dynamics_bce_delta",
+        "dynamics_bce_relative_improvement",
+        "dynamics_accuracy_delta",
+        "dynamics_f1_delta",
+        "dynamics_average_precision_delta",
+        "dynamics_roc_auc_delta",
     )
     return {
         "sample_count": len(records),
         **{
             field: float(np.mean([record[field] for record in records]))
             for field in scalar_fields
+        },
+        "initial_dynamics": {
+            field: _mean_optional(
+                [record[f"initial_dynamics_{field}"] for record in records]
+            )
+            for field in dynamics_fields
+        },
+        "refined_dynamics": {
+            field: _mean_optional(
+                [record[f"refined_dynamics_{field}"] for record in records]
+            )
+            for field in dynamics_fields
+        },
+        **{
+            field: _mean_optional([record[field] for record in records])
+            for field in dynamics_delta_fields
         },
         "initial": {
             field: _mean_optional(
@@ -203,12 +293,21 @@ def _evaluate_target(
                 values["z20"],
                 values["lagged_correlation"],
             )
-            prediction_logits = gcn(
-                temporal_encoder(query_x),
+            temporal_hidden = temporal_encoder(query_x)
+            initial_prediction_logits = gcn(
+                temporal_hidden,
+                initial_adjacency,
+            )
+            refined_prediction_logits = gcn(
+                temporal_hidden,
                 refined_output["adjacency"],
             )
-            dynamics_bce = dynamics_prediction_loss(prediction_logits, query_x)
-            accuracy = next_step_accuracy(prediction_logits, query_x)
+            initial_dynamics_metrics = _discrete_dynamics_metrics(
+                initial_prediction_logits, query_x
+            )
+            refined_dynamics_metrics = _discrete_dynamics_metrics(
+                refined_prediction_logits, query_x
+            )
         initial_metrics = _edge_metrics(
             adjacency,
             initial_adjacency,
@@ -219,11 +318,57 @@ def _evaluate_target(
             refined_output["adjacency"],
             validation_threshold,
         )
+        dynamics_bce_delta = (
+            refined_dynamics_metrics["bce"]
+            - initial_dynamics_metrics["bce"]
+        )
+        dynamics_bce_relative_improvement = (
+            (
+                initial_dynamics_metrics["bce"]
+                - refined_dynamics_metrics["bce"]
+            )
+            / initial_dynamics_metrics["bce"]
+            if initial_dynamics_metrics["bce"] > 1.0e-12
+            else None
+        )
         records.append(
             {
                 **metadata,
-                "dynamics_bce": float(dynamics_bce.item()),
-                "next_step_accuracy": float(accuracy.item()),
+                "dynamics_bce": refined_dynamics_metrics["bce"],
+                "next_step_accuracy": refined_dynamics_metrics["accuracy"],
+                **{
+                    f"initial_dynamics_{field}": value
+                    for field, value in initial_dynamics_metrics.items()
+                },
+                **{
+                    f"refined_dynamics_{field}": value
+                    for field, value in refined_dynamics_metrics.items()
+                },
+                "dynamics_bce_delta": dynamics_bce_delta,
+                "dynamics_bce_relative_improvement": (
+                    dynamics_bce_relative_improvement
+                ),
+                "dynamics_accuracy_delta": (
+                    refined_dynamics_metrics["accuracy"]
+                    - initial_dynamics_metrics["accuracy"]
+                ),
+                "dynamics_f1_delta": (
+                    refined_dynamics_metrics["f1"]
+                    - initial_dynamics_metrics["f1"]
+                ),
+                "dynamics_average_precision_delta": (
+                    refined_dynamics_metrics["average_precision"]
+                    - initial_dynamics_metrics["average_precision"]
+                ),
+                "dynamics_roc_auc_delta": (
+                    refined_dynamics_metrics["roc_auc"]
+                    - initial_dynamics_metrics["roc_auc"]
+                    if (
+                        refined_dynamics_metrics["roc_auc"] is not None
+                        and initial_dynamics_metrics["roc_auc"] is not None
+                    )
+                    else None
+                ),
                 "alpha": float(refined_output["alpha"].item()),
                 "delta_log_degree": float(
                     refined_output["delta_log_degree"].item()
@@ -268,6 +413,8 @@ def _evaluate_target(
     maximum_degrees = [int(record["maximum_degree"]) for record in graph_records]
     summary = {
         "source_num_nodes": source_num_nodes_filter,
+        "legacy_dynamics_bce_field": "refined_dynamics_bce",
+        "legacy_next_step_accuracy_field": "refined_dynamics_accuracy",
         "actual_num_nodes": {
             "min": min(actual_num_nodes),
             "mean": float(np.mean(actual_num_nodes)),
@@ -318,6 +465,10 @@ def _evaluate_target(
             "data_root": str(DATA_ROOT.resolve()),
             "initialization_cache_root": str(INITIALIZATION_CACHE_ROOT.resolve()),
             "validation_threshold": validation_threshold,
+            "legacy_dynamics_bce_field": "refined_dynamics_bce",
+            "legacy_next_step_accuracy_field": (
+                "refined_dynamics_accuracy"
+            ),
             "sample_count": len(records),
         },
     )
@@ -330,7 +481,7 @@ def main() -> None:
     parser.add_argument(
         "--checkpoint",
         type=str,
-        default="runs/large_refinement_cfc/best.pt",
+        default="runs/large_refinement_tcn/best.pt",
     )
     parser.add_argument("--device", default=DEVICE)
     args = parser.parse_args()

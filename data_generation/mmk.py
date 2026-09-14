@@ -6,8 +6,8 @@ import numpy as np
 from scipy import sparse
 
 
-MMK_INTERNAL_DT = 0.05
-MMK_OBSERVATION_DT = 1.0
+MMK_INTERNAL_DT = 0.01
+MMK_OBSERVATION_DT = 0.1
 MMK_MICROSTEPS_PER_OBSERVATION = int(
     round(MMK_OBSERVATION_DT / MMK_INTERNAL_DT)
 )

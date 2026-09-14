@@ -12,6 +12,7 @@ SPRING_VEL_NORM = 0.5
 SPRING_INTERACTION_STRENGTH = 0.1
 SPRING_NOISE_VAR = 0.0
 SPRING_INTERNAL_DT = 0.001
+SPRING_MAX_FORCE = SPRING_INTERACTION_STRENGTH / SPRING_INTERNAL_DT
 SPRING_MICROSTEPS_PER_OBSERVATION = 100
 SPRING_OBSERVATION_DT = (
     SPRING_INTERNAL_DT * SPRING_MICROSTEPS_PER_OBSERVATION
@@ -70,7 +71,7 @@ def simulate_spring(
         laplacian_position = (
             degrees[:, None] * flat_position - adjacency_csr @ flat_position
         )
-        return (
+        force_value = (
             -SPRING_INTERACTION_STRENGTH
             * laplacian_position.reshape(num_nodes, num_rollouts, 2).transpose(
                 1,
@@ -78,6 +79,7 @@ def simulate_spring(
                 2,
             )
         )
+        return np.clip(force_value, -SPRING_MAX_FORCE, SPRING_MAX_FORCE)
 
     velocity += SPRING_INTERNAL_DT * force(location)
     for observation_index in range(1, num_steps + 1):
