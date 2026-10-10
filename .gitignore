@@ -4,3 +4,11 @@ __pycache__/
 *.log
 runs/
 data_generation/data/
+empirical/data/discrete/
+empirical/data/continuous/
+empirical/data/graphs/**/*.npz
+empirical/data/graphs/**/*_node_mapping.json
+empirical/data/graphs/**/*_statistics.json
+empirical/data/graphs/**/*.tmp
+empirical/cache/
+empirical/results/
