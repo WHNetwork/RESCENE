@@ -20,12 +20,16 @@ class SharedLargeGraphRefiner(nn.Module):
         pair_hidden_dim: int = 64,
         head_hidden_dim: int = 128,
         dropout: float = 0.0,
+        alpha_max: float | None = None,
     ) -> None:
         super().__init__()
         if pair_hidden_dim <= 0 or head_hidden_dim <= 0:
             raise ValueError("refiner dimensions must be positive")
+        if alpha_max is not None and alpha_max <= 0.0:
+            raise ValueError("alpha_max must be positive when provided")
         self.pair_hidden_dim = pair_hidden_dim
         self.head_hidden_dim = head_hidden_dim
+        self.alpha_max = alpha_max
         self.pair_encoder = nn.Sequential(
             nn.Linear(4, pair_hidden_dim),
             nn.GELU(),
@@ -90,7 +94,10 @@ class SharedLargeGraphRefiner(nn.Module):
             )
         )
         raw_alpha, delta_log_degree = self.calibration_head(graph_features).unbind()
-        alpha = F.softplus(raw_alpha)
+        if self.alpha_max is None:
+            alpha = F.softplus(raw_alpha)
+        else:
+            alpha = self.alpha_max * torch.sigmoid(raw_alpha)
         delta_log_degree = torch.clamp(delta_log_degree, -4.0, 4.0)
         degree_scale = torch.exp(delta_log_degree)
         target_mean_soft_degree = torch.clamp(

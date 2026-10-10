@@ -1,4 +1,4 @@
-"""Evaluate a refactored large model with validation-selected thresholds."""
+"""Evaluate discrete Markov v4 with separate validation-selected thresholds."""
 
 from __future__ import annotations
 
@@ -29,12 +29,10 @@ if str(PROJECT_ROOT) not in sys.path:
 from data_loading.initialization_cache import load_initialization_cache  # noqa: E402
 from data_loading.large_dynamics import LargeDiscreteDynamicsDataset  # noqa: E402
 from data_loading.structural import DYNAMICS_FIELDS  # noqa: E402
-from modeling.dynamics import (  # noqa: E402
-    SharedDynamicsCfC,
-    SharedDynamicsTCN,
-    SharedOneLayerGCN,
-    dynamics_prediction_loss,
-    next_step_accuracy,
+from modeling.dynamics_discrete_markov import (  # noqa: E402
+    SharedDiscreteMarkovGCN,
+    discrete_markov_dynamics_loss,
+    discrete_markov_next_step_accuracy,
 )
 from modeling.large_refiner import SharedLargeGraphRefiner  # noqa: E402
 
@@ -50,7 +48,9 @@ KERNEL_CHECKPOINT = (
     PROJECT_ROOT / "runs" / "small_structural_obs1000" / "best.pt"
 )
 DEVICE = "cuda:3"
-MODEL_VERSION = "large_shared_refiner_temporal_gcn_small_kernel"
+MARKOV_MODEL_VERSION = (
+    "large_discrete_markov_gcn_pretrained_bounded_alpha_prior_v4"
+)
 INITIALIZER_OBSERVATION_BUDGET = 1000
 DYNAMICS_OBSERVATION_BUDGET = 1000
 EVALUATION_TARGETS = (
@@ -114,18 +114,20 @@ def _edge_metrics(
     }
 
 
-def _discrete_dynamics_metrics(
+def _markov_dynamics_metrics(
     prediction_logits: torch.Tensor,
-    query_x: torch.Tensor,
+    next_state: torch.Tensor,
 ) -> dict[str, float | None]:
-    bce = dynamics_prediction_loss(prediction_logits, query_x)
-    accuracy = next_step_accuracy(prediction_logits, query_x)
-    target = query_x[:, :, 1:, 0].permute(0, 2, 1)
-    probabilities = torch.sigmoid(prediction_logits)
-    predictions = probabilities >= 0.5
-    target_flat = target.detach().cpu().numpy().reshape(-1)
-    probability_flat = probabilities.detach().cpu().numpy().reshape(-1)
-    prediction_flat = predictions.detach().cpu().numpy().reshape(-1)
+    bce = discrete_markov_dynamics_loss(prediction_logits, next_state)
+    accuracy = discrete_markov_next_step_accuracy(
+        prediction_logits,
+        next_state,
+    )
+    target_flat = next_state[..., 0].detach().cpu().numpy().reshape(-1)
+    probability_flat = (
+        torch.sigmoid(prediction_logits).detach().cpu().numpy().reshape(-1)
+    )
+    prediction_flat = probability_flat >= 0.5
     return {
         "bce": float(bce.item()),
         "accuracy": float(accuracy.item()),
@@ -244,12 +246,13 @@ def _evaluate_target(
     checkpoint_path: Path,
     output_root: Path,
     refiner: SharedLargeGraphRefiner,
-    temporal_encoder: torch.nn.Module,
-    gcn: SharedOneLayerGCN,
+    dynamics_model: SharedDiscreteMarkovGCN,
     device: torch.device,
 ) -> None:
     configuration = checkpoint["configuration"]
-    validation_threshold = float(configuration["validation_threshold"])
+    # Select each output's threshold independently on validation, then freeze for test.
+    initial_threshold = float(configuration["validation_initial_threshold"])
+    refined_threshold = float(configuration["validation_refined_threshold"])
     dataset = LargeDiscreteDynamicsDataset(
         split=split,
         data_root=DATA_ROOT,
@@ -293,30 +296,33 @@ def _evaluate_target(
                 values["z20"],
                 values["lagged_correlation"],
             )
-            temporal_hidden = temporal_encoder(query_x)
-            initial_prediction_logits = gcn(
-                temporal_hidden,
+            current_state = query_x[:, :, :-1, :].permute(0, 2, 1, 3)
+            next_state = query_x[:, :, 1:, :].permute(0, 2, 1, 3)
+            initial_prediction_logits = dynamics_model(
+                current_state,
                 initial_adjacency,
             )
-            refined_prediction_logits = gcn(
-                temporal_hidden,
+            refined_prediction_logits = dynamics_model(
+                current_state,
                 refined_output["adjacency"],
             )
-            initial_dynamics_metrics = _discrete_dynamics_metrics(
-                initial_prediction_logits, query_x
+            initial_dynamics_metrics = _markov_dynamics_metrics(
+                initial_prediction_logits,
+                next_state,
             )
-            refined_dynamics_metrics = _discrete_dynamics_metrics(
-                refined_prediction_logits, query_x
+            refined_dynamics_metrics = _markov_dynamics_metrics(
+                refined_prediction_logits,
+                next_state,
             )
         initial_metrics = _edge_metrics(
             adjacency,
             initial_adjacency,
-            validation_threshold,
+            initial_threshold,
         )
         refined_metrics = _edge_metrics(
             adjacency,
             refined_output["adjacency"],
-            validation_threshold,
+            refined_threshold,
         )
         dynamics_bce_delta = (
             refined_dynamics_metrics["bce"]
@@ -464,7 +470,8 @@ def _evaluate_target(
             "source_num_nodes_filter": source_num_nodes_filter,
             "data_root": str(DATA_ROOT.resolve()),
             "initialization_cache_root": str(INITIALIZATION_CACHE_ROOT.resolve()),
-            "validation_threshold": validation_threshold,
+            "validation_initial_threshold": initial_threshold,
+            "validation_refined_threshold": refined_threshold,
             "legacy_dynamics_bce_field": "refined_dynamics_bce",
             "legacy_next_step_accuracy_field": (
                 "refined_dynamics_accuracy"
@@ -481,7 +488,10 @@ def main() -> None:
     parser.add_argument(
         "--checkpoint",
         type=str,
-        default="runs/large_refinement_tcn/best.pt",
+        default=(
+            "runs/large_discrete_prior/"
+            "bounded_alpha4_lambda_1e-2/best.pt"
+        ),
     )
     parser.add_argument("--device", default=DEVICE)
     args = parser.parse_args()
@@ -497,36 +507,33 @@ def main() -> None:
     required_fields = (
         "model_version",
         "shared_refiner_state_dict",
-        "temporal_encoder_state_dict",
-        "one_layer_gcn_state_dict",
         "configuration",
     )
     for field in required_fields:
         if field not in checkpoint:
             raise KeyError(f"checkpoint is missing required key: {field}")
-    if checkpoint["model_version"] != MODEL_VERSION:
-        raise ValueError("evaluate_large.py only supports refactored checkpoints")
+    if checkpoint["model_version"] != MARKOV_MODEL_VERSION:
+        raise ValueError(
+            f"evaluate_large.py requires {MARKOV_MODEL_VERSION}; "
+            f"received {checkpoint['model_version']}"
+        )
 
     configuration = checkpoint["configuration"]
-    temporal_backbone = configuration["temporal_backbone"]
-    temporal_config = configuration["temporal_encoder_config"]
-    if temporal_backbone == "tcn":
-        temporal_encoder = SharedDynamicsTCN(**temporal_config).to(device)
-    elif temporal_backbone == "cfc":
-        temporal_encoder = SharedDynamicsCfC(**temporal_config).to(device)
-    else:
-        raise ValueError("checkpoint temporal_backbone must be 'tcn' or 'cfc'")
-    refiner = SharedLargeGraphRefiner(**configuration["refiner_config"]).to(device)
-    gcn = SharedOneLayerGCN(**configuration["gcn_config"]).to(device)
-    refiner.load_state_dict(checkpoint["shared_refiner_state_dict"], strict=True)
-    temporal_encoder.load_state_dict(
-        checkpoint["temporal_encoder_state_dict"],
+    if "dynamics_model_state_dict" not in checkpoint:
+        raise KeyError(
+            "Markov checkpoint is missing dynamics_model_state_dict"
+        )
+    dynamics_model = SharedDiscreteMarkovGCN(
+        **configuration["dynamics_model_config"]
+    ).to(device)
+    dynamics_model.load_state_dict(
+        checkpoint["dynamics_model_state_dict"],
         strict=True,
     )
-    gcn.load_state_dict(checkpoint["one_layer_gcn_state_dict"], strict=True)
+    refiner = SharedLargeGraphRefiner(**configuration["refiner_config"]).to(device)
+    refiner.load_state_dict(checkpoint["shared_refiner_state_dict"], strict=True)
     refiner.eval()
-    temporal_encoder.eval()
-    gcn.eval()
+    dynamics_model.eval()
 
     for name, split, source_num_nodes_filter in EVALUATION_TARGETS:
         _evaluate_target(
@@ -537,8 +544,7 @@ def main() -> None:
             checkpoint_path,
             output_root,
             refiner,
-            temporal_encoder,
-            gcn,
+            dynamics_model,
             device,
         )
 
