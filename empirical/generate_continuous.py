@@ -48,7 +48,8 @@ def dynamics_seed_schedule(dataset_seed: int) -> dict:
 
 def validate_continuous_sample(data: dict, name: str, dataset_seed: int, seeds: dict) -> None:
     validate_sample_identity(data, name, "large_continuous_v1", dataset_seed, seeds)
-    if np.asarray(data["source_graph_dataset"]).shape != () or str(data["source_graph_dataset"].item()) != "large_discrete_v1":
+    source_graph_dataset = np.asarray(data["source_graph_dataset"])
+    if source_graph_dataset.shape != () or str(source_graph_dataset.item()) != "large_discrete_v1":
         raise ValueError(f"{name}: source_graph_dataset must be large_discrete_v1")
     validate_continuous_dynamics_sample(data, data["adjacency"])
     parameter_fields = (

@@ -19,7 +19,7 @@ from data_loading import initialization_cache_continuous as continuous_cache
 from data_loading.initialization_cache import file_sha256
 from data_loading.large_dynamics import LargeDiscreteDynamicsDataset
 from data_loading.large_graph_continuous import LargeGraphContinuousDataset
-from empirical.graph_io import NETWORKS, attach_network_metadata
+from empirical.graph_io import NETWORKS, SKIPPED_INFERENCE_NETWORKS, attach_network_metadata
 from modeling.multiscale_initializer import FrozenMultiscaleKernelInitializer
 from modeling.multiscale_initializer_continuous import FrozenContinuousMultiscaleKernelInitializer
 from training.precompute_large_initialization_continuous import _validate_kernel_checkpoint
@@ -85,6 +85,10 @@ def main() -> None:
     data_root = args.data_root or PROJECT_ROOT / "empirical" / "data" / args.mode
     cache_root = args.cache_root or PROJECT_ROOT / "empirical" / "cache" / args.mode
     kernel_checkpoint = args.kernel_checkpoint or DEFAULT_KERNEL_CHECKPOINTS[args.mode]
+    kernel_checkpoint = kernel_checkpoint.expanduser()
+    if not kernel_checkpoint.is_absolute():
+        kernel_checkpoint = PROJECT_ROOT / kernel_checkpoint
+    kernel_checkpoint = kernel_checkpoint.resolve()
     device = torch.device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested but is unavailable")
@@ -104,7 +108,7 @@ def main() -> None:
         initializer_class = FrozenMultiscaleKernelInitializer
         from modeling.multiscale_initializer import WINDOW_BATCH_SIZES
     dataset = dataset_class("test_empirical", data_root, 1000, 1000)
-    attach_network_metadata(dataset, args.network)
+    attach_network_metadata(dataset, args.network, SKIPPED_INFERENCE_NETWORKS)
     initializer = initializer_class(
         small_model_config=dict(checkpoint["model_config"]),
         pretrained_state_dict=checkpoint["model_state_dict"],

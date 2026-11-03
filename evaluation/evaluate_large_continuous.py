@@ -6,6 +6,7 @@ import argparse
 import csv
 import json
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,11 @@ from modeling.dynamics_continuous import (  # noqa: E402
     continuous_dynamics_prediction_loss,
 )
 from modeling.large_refiner import SharedLargeGraphRefiner  # noqa: E402
+from evaluation.reporting import (  # noqa: E402
+    add_swanlab_arguments,
+    publish,
+    sample_figures,
+)
 
 
 DATA_ROOT = PROJECT_ROOT / "data_generation" / "data" / "large_continuous"
@@ -256,7 +262,12 @@ def _evaluate_target(
     refiner: SharedLargeGraphRefiner,
     dynamics_model: SharedContinuousPairwiseDynamics,
     device: torch.device,
+    swanlab_options: argparse.Namespace | None = None,
 ) -> None:
+    output_dir = output_root / name
+    sample_paths: list[Path] = []
+    seen_plot_groups: set[tuple[str, str]] = set()
+    swanlab_enabled = swanlab_options is not None and swanlab_options.swanlab_mode != "disabled"
     initial_threshold = float(checkpoint["validation_initial_threshold"])
     refined_threshold = float(checkpoint["validation_refined_threshold"])
     dataset = LargeGraphContinuousDataset(
@@ -325,6 +336,15 @@ def _evaluate_target(
         refined_metrics = _edge_metrics(
             adjacency, refined_output["adjacency"], refined_threshold
         )
+        if swanlab_enabled:
+            sample_paths.extend(sample_figures(
+                output_dir,
+                {**metadata, "sample_index": sample_index},
+                adjacency,
+                initial_adjacency,
+                seen_plot_groups,
+                refined=refined_output["adjacency"],
+            ))
         dynamics_mse_delta = (
             refined_dynamics_metrics["mse"]
             - initial_dynamics_metrics["mse"]
@@ -450,45 +470,54 @@ def _evaluate_target(
             for family in graph_families
         },
     }
-    output_dir = output_root / name
     output_dir.mkdir(parents=True, exist_ok=True)
-    _write_json(
-        output_dir / "config.json",
-        {
-            "checkpoint": str(checkpoint_path.resolve()),
-            "checkpoint_epoch": int(checkpoint["epoch"]),
-            "model_version": checkpoint["model_version"],
-            "dataset_version": DATASET_VERSION,
-            "split": split,
-            "source_num_nodes_filter": source_num_nodes_filter,
-            "data_root": str(DATA_ROOT.resolve()),
-            "initialization_cache_root": str(
-                INITIALIZATION_CACHE_ROOT.resolve()
-            ),
-            "initial_selected_threshold": initial_threshold,
-            "refined_selected_threshold": refined_threshold,
-            "initial_threshold_source": (
-                "checkpoint_validation_initial_threshold"
-            ),
-            "refined_threshold_source": (
-                "checkpoint_validation_refined_threshold"
-            ),
-            "dynamics_metric_space": "support_normalized_next_delta",
-            "legacy_dynamics_mse_field": "refined_dynamics_mse",
-            "sample_count": len(records),
-        },
-    )
+    config = {
+        "checkpoint": str(checkpoint_path.resolve()),
+        "checkpoint_epoch": int(checkpoint["epoch"]),
+        "model_version": checkpoint["model_version"],
+        "dataset_version": DATASET_VERSION,
+        "split": split,
+        "source_num_nodes_filter": source_num_nodes_filter,
+        "data_root": str(DATA_ROOT.resolve()),
+        "initialization_cache_root": str(INITIALIZATION_CACHE_ROOT.resolve()),
+        "kernel_checkpoint": str(KERNEL_CHECKPOINT.resolve()),
+        "initializer_observation_budget": INITIALIZER_OBSERVATION_BUDGET,
+        "dynamics_observation_budget": DYNAMICS_OBSERVATION_BUDGET,
+        "initial_selected_threshold": initial_threshold,
+        "refined_selected_threshold": refined_threshold,
+        "initial_threshold_source": "checkpoint_validation_initial_threshold",
+        "refined_threshold_source": "checkpoint_validation_refined_threshold",
+        "dynamics_metric_space": "support_normalized_next_delta",
+        "legacy_dynamics_mse_field": "refined_dynamics_mse",
+        "sample_count": len(records),
+    }
+    if swanlab_options is not None:
+        config.update({
+            "swanlab_mode": swanlab_options.swanlab_mode,
+            "swanlab_project": swanlab_options.swanlab_project,
+            "swanlab_experiment_name": swanlab_options.swanlab_experiment_name,
+        })
+    _write_json(output_dir / "config.json", config)
     _write_csv(output_dir / "per_sample.csv", records)
     _write_json(output_dir / "summary.json", summary)
+    if swanlab_options is not None:
+        publish(
+            records, summary, "continuous", "large", output_dir,
+            swanlab_options, config, sample_paths, target=name,
+        )
 
 
 def main() -> None:
+    global DATA_ROOT, INITIALIZATION_CACHE_ROOT, KERNEL_CHECKPOINT
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
     parser.add_argument("--device", default=DEVICE)
+    add_swanlab_arguments(parser)
     args = parser.parse_args()
     checkpoint_path = args.checkpoint.resolve()
-    output_root = checkpoint_path.parent / "evaluation"
+    run_stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    output_root = checkpoint_path.parent / f"evaluation_{run_stamp}"
 
     device = torch.device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
@@ -518,6 +547,13 @@ def main() -> None:
             "evaluate_large_continuous.py only supports continuous checkpoints"
         )
     configuration = checkpoint["configuration"]
+    DATA_ROOT = Path(configuration.get("data_root", DATA_ROOT)).resolve()
+    INITIALIZATION_CACHE_ROOT = Path(
+        configuration.get("initialization_cache_root", INITIALIZATION_CACHE_ROOT)
+    ).resolve()
+    KERNEL_CHECKPOINT = Path(
+        configuration.get("kernel_checkpoint", KERNEL_CHECKPOINT)
+    ).resolve()
     if configuration.get("dataset_version") != DATASET_VERSION:
         raise ValueError("checkpoint dataset_version is incompatible")
     if configuration.get("training_objective") != (
@@ -572,6 +608,10 @@ def main() -> None:
     refiner.eval()
     dynamics_model.eval()
 
+    output_root.mkdir(parents=True, exist_ok=False)
+    print(f"[EVAL] Checkpoint: {checkpoint_path}", flush=True)
+    print(f"[EVAL] Cache: {INITIALIZATION_CACHE_ROOT}", flush=True)
+    print(f"[EVAL] Output: {output_root}", flush=True)
     for name, split, source_num_nodes_filter in EVALUATION_TARGETS:
         _evaluate_target(
             name,
@@ -583,6 +623,7 @@ def main() -> None:
             refiner,
             dynamics_model,
             device,
+            swanlab_options=args,
         )
 
 

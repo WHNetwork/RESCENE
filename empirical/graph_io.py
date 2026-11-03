@@ -20,6 +20,12 @@ NETWORKS = (
     "moreno", "Celegans", "email", "Erdos972", "soc-hamsterster",
     "jazz", "NS_GC", "road-minnesota", "USAir97", "yeast",
 )
+# Temporarily skip Erdos972 during precompute/Eval because of GPU memory cost.
+# Comment out the entry below to restore all ten networks; keep NETWORKS unchanged
+# so generation seed schedules remain stable.
+SKIPPED_INFERENCE_NETWORKS = (
+    "Erdos972",
+)
 FORMATS = {".csv", ".txt", ".tsv", ".edges", ".edgelist", ".mtx"}
 DEFAULT_GRAPH_DIR = PROJECT_ROOT / "empirical" / "data" / "graphs"
 DEFAULT_RAW_DIR = DEFAULT_GRAPH_DIR
@@ -393,7 +399,8 @@ def save_graph(graph_dir: Path, data: dict[str, Any], *, resume: bool = False) -
         write_json(statistics_path, graph_summary(data))
 
 
-def attach_network_metadata(dataset: Any, network: str | None = None) -> None:
+def attach_network_metadata(dataset: Any, network: str | None = None,
+                            skip_networks: tuple[str, ...] = ()) -> None:
     """Enrich existing loader records without altering trajectory loading."""
     extras = {}
     for record in dataset.samples:
@@ -404,8 +411,10 @@ def attach_network_metadata(dataset: Any, network: str | None = None) -> None:
         record.update(extras[relative])
     if network is not None:
         dataset.samples = [record for record in dataset.samples if record["network_name"] == network]
+    if skip_networks:
+        dataset.samples = [record for record in dataset.samples if record["network_name"] not in skip_networks]
     if not dataset.samples:
-        raise ValueError(f"no empirical samples for network={network!r}")
+        raise ValueError(f"no empirical samples for network={network!r}; skipped networks={skip_networks}")
     for index, record in enumerate(dataset.samples):
         record["sample_index"] = index
     dataset.graph_count = len({record["relative_path"] for record in dataset.samples})

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 import sys
@@ -35,13 +36,17 @@ from data_loading.structural import (  # noqa: E402
 from modeling.small_structural import (  # noqa: E402
     RESCENESmallStructuralModel,
 )
+from evaluation.reporting import (  # noqa: E402
+    add_swanlab_arguments,
+    publish,
+    sample_figures,
+)
 
 
 DATA_ROOT = PROJECT_ROOT / "data_generation" / "data" / "small_discrete"
 CHECKPOINT_PATH = (
     PROJECT_ROOT / "runs" / "small_structural_obs1000" / "best.pt"
 )
-OUTPUT_DIR = CHECKPOINT_PATH.parent / "evaluation_test"
 SPLIT = "test"
 TRAJECTORY_POOL = "query"
 OBSERVATION_BUDGET = 1000
@@ -122,11 +127,23 @@ def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
 
 
 def main() -> None:
-    device = torch.device(DEVICE)
+    parser = argparse.ArgumentParser(description="Evaluate the discrete small structural predictor.")
+    parser.add_argument("--checkpoint", type=Path, default=CHECKPOINT_PATH)
+    parser.add_argument("--data-root", type=Path, default=DATA_ROOT)
+    parser.add_argument("--split", default=SPLIT)
+    parser.add_argument("--output-dir", type=Path, default=None)
+    parser.add_argument("--device", default=DEVICE)
+    add_swanlab_arguments(parser)
+    args = parser.parse_args()
+    checkpoint_path = args.checkpoint.resolve()
+    data_root = args.data_root.resolve()
+    output_dir = (args.output_dir.resolve() if args.output_dir is not None else
+                  checkpoint_path.parent / "evaluation_test")
+    device = torch.device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested but is unavailable")
 
-    checkpoint = torch.load(CHECKPOINT_PATH, map_location="cpu", weights_only=False)
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     for field in (
         "model_config",
         "model_state_dict",
@@ -137,8 +154,8 @@ def main() -> None:
     validation_threshold = float(checkpoint["validation_selected_threshold"])
 
     dataset = StructuralTrainingDataset(
-        split=SPLIT,
-        data_root=DATA_ROOT,
+        split=args.split,
+        data_root=data_root,
         observation_budget=OBSERVATION_BUDGET,
         trajectory_pool=TRAJECTORY_POOL,
         randomize_rollouts=False,
@@ -170,6 +187,9 @@ def main() -> None:
     model.eval()
 
     records: list[dict[str, Any]] = []
+    sample_paths: list[Path] = []
+    seen_plot_groups: set[tuple[str, str]] = set()
+    swanlab_enabled = args.swanlab_mode != "disabled"
     progress = tqdm(
         loader,
         desc="Evaluate small structural test",
@@ -208,6 +228,14 @@ def main() -> None:
                         ),
                     }
                 )
+                if swanlab_enabled:
+                    sample_paths.extend(sample_figures(
+                        output_dir,
+                        records[-1],
+                        adjacency[batch_index],
+                        torch.sigmoid(logits[batch_index]),
+                        seen_plot_groups,
+                    ))
 
     num_nodes_values = sorted({int(record["num_nodes"]) for record in records})
     graph_families = sorted({str(record["graph_family"]) for record in records})
@@ -237,23 +265,28 @@ def main() -> None:
         },
     }
 
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    _write_json(
-        OUTPUT_DIR / "config.json",
-        {
-            "checkpoint": str(CHECKPOINT_PATH.resolve()),
-            "data_root": str(DATA_ROOT.resolve()),
-            "split": SPLIT,
-            "trajectory_pool": TRAJECTORY_POOL,
-            "observation_budget": OBSERVATION_BUDGET,
-            "selected_rollouts": dataset.selected_rollouts,
-            "num_steps_per_rollout": dataset.num_steps_per_rollout,
-            "validation_selected_threshold": validation_threshold,
-            "sample_count": len(records),
-        },
+    config = {
+        "checkpoint": str(checkpoint_path),
+        "data_root": str(data_root),
+        "split": args.split,
+        "trajectory_pool": TRAJECTORY_POOL,
+        "observation_budget": OBSERVATION_BUDGET,
+        "selected_rollouts": dataset.selected_rollouts,
+        "num_steps_per_rollout": dataset.num_steps_per_rollout,
+        "validation_selected_threshold": validation_threshold,
+        "sample_count": len(records),
+        "swanlab_mode": args.swanlab_mode,
+        "swanlab_project": args.swanlab_project,
+        "swanlab_experiment_name": args.swanlab_experiment_name,
+    }
+    output_dir.mkdir(parents=True, exist_ok=True)
+    _write_json(output_dir / "config.json", config)
+    _write_csv(output_dir / "per_sample.csv", records)
+    _write_json(output_dir / "summary.json", summary)
+    publish(
+        records, summary, "discrete", "small", output_dir,
+        args, config, sample_paths,
     )
-    _write_csv(OUTPUT_DIR / "per_sample.csv", records)
-    _write_json(OUTPUT_DIR / "summary.json", summary)
 
 
 if __name__ == "__main__":

@@ -36,6 +36,11 @@ from data_loading.structural_continuous import (  # noqa: E402
 from modeling.small_structural_continuous import (  # noqa: E402
     RESCENEContinuousSmallStructuralModel,
 )
+from evaluation.reporting import (  # noqa: E402
+    add_swanlab_arguments,
+    publish,
+    sample_figures,
+)
 
 
 DEFAULT_CHECKPOINT = (
@@ -64,6 +69,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--split", type=str, default=DEFAULT_SPLIT)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--device", type=str, default=DEFAULT_DEVICE)
+    add_swanlab_arguments(parser)
     return parser.parse_args()
 
 
@@ -235,6 +241,9 @@ def main() -> None:
     model.eval()
 
     records: list[dict[str, Any]] = []
+    sample_paths: list[Path] = []
+    seen_plot_groups: set[tuple[str, str]] = set()
+    swanlab_enabled = args.swanlab_mode != "disabled"
     progress = tqdm(
         loader,
         desc="Evaluate continuous small structural test",
@@ -289,6 +298,14 @@ def main() -> None:
                         ),
                     }
                 )
+                if swanlab_enabled:
+                    sample_paths.extend(sample_figures(
+                        output_dir,
+                        records[-1],
+                        adjacency[batch_index],
+                        scores[batch_index],
+                        seen_plot_groups,
+                    ))
 
     overall = _aggregate(records)
     by_dynamics = {
@@ -344,12 +361,20 @@ def main() -> None:
             "normalization_epsilon"
         ],
         "device": str(device),
+        "sample_count": len(records),
+        "swanlab_mode": args.swanlab_mode,
+        "swanlab_project": args.swanlab_project,
+        "swanlab_experiment_name": args.swanlab_experiment_name,
     }
 
     output_dir.mkdir(parents=True, exist_ok=True)
     _write_csv(output_dir / "per_sample.csv", records)
     _write_json(output_dir / "summary.json", summary)
     _write_json(output_dir / "config.json", config)
+    publish(
+        records, summary, "continuous", "small", output_dir,
+        args, config, sample_paths,
+    )
 
     print("Test completed")
     print(f"Samples = {len(records)}")

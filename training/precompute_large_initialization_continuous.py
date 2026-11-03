@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+from datetime import datetime
 from pathlib import Path
+from time import perf_counter
 
 import torch
 from tqdm import tqdm
@@ -16,8 +19,6 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from data_loading.initialization_cache_continuous import (  # noqa: E402
     KERNEL_MODEL_VERSION,
-    initialization_cache_path,
-    load_initialization_cache,
     save_initialization_cache,
 )
 from data_loading.large_graph_continuous import (  # noqa: E402
@@ -30,13 +31,8 @@ from modeling.multiscale_initializer_continuous import (  # noqa: E402
 
 
 DATA_ROOT = PROJECT_ROOT / "data_generation" / "data" / "large_continuous"
-KERNEL_CHECKPOINT = (
-    PROJECT_ROOT
-    / "runs"
-    / "small_structural_continuous_obs1000"
-    / "best.pt"
-)
-CACHE_ROOT = PROJECT_ROOT / "runs" / "large_continuous" / "initialization_cache"
+CACHE_OUTPUT_ROOT = PROJECT_ROOT / "runs" / "large_continuous"
+DEVICE = "cuda"
 INITIALIZER_OBSERVATION_BUDGET = 1000
 PRECOMPUTE_TARGETS = (
     ("train", 500),
@@ -86,8 +82,23 @@ def _validate_kernel_checkpoint(checkpoint: dict) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--device", default="cuda")
+    parser = argparse.ArgumentParser(
+        description="Generate initialization caches in a new timestamped directory."
+    )
+    parser.add_argument(
+        "--kernel-checkpoint",
+        type=Path,
+        required=True,
+        help="Path to best.pt from the small-graph training run to use.",
+    )
+    parser.add_argument("--data-root", type=Path, default=DATA_ROOT)
+    parser.add_argument(
+        "--output-root",
+        type=Path,
+        default=CACHE_OUTPUT_ROOT,
+        help="Parent directory; each run creates initialization_cache_<timestamp> inside it.",
+    )
+    parser.add_argument("--device", default=DEVICE)
     parser.add_argument(
         "--targets",
         nargs="+",
@@ -99,8 +110,12 @@ def main() -> None:
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested but is unavailable")
 
+    started_at = datetime.now().astimezone()
+    started = perf_counter()
+    kernel_checkpoint = args.kernel_checkpoint.resolve()
+    data_root = args.data_root.resolve()
     checkpoint = torch.load(
-        KERNEL_CHECKPOINT, map_location="cpu", weights_only=False
+        kernel_checkpoint, map_location="cpu", weights_only=False
     )
     _validate_kernel_checkpoint(checkpoint)
     initializer = FrozenContinuousMultiscaleKernelInitializer(
@@ -109,12 +124,42 @@ def main() -> None:
     ).to(device)
     initializer.eval()
 
-    for split, source_num_nodes in PRECOMPUTE_TARGETS:
-        if split not in args.targets:
-            continue
+    run_stamp = started_at.strftime("%Y%m%d-%H%M%S-%f")
+    cache_root = args.output_root.resolve() / f"initialization_cache_{run_stamp}"
+    cache_root.mkdir(parents=True, exist_ok=False)
+    targets = [
+        (split, source_num_nodes)
+        for split, source_num_nodes in PRECOMPUTE_TARGETS
+        if split in args.targets
+    ]
+    configuration = {
+        "created_at": started_at.isoformat(),
+        "kernel_checkpoint": str(kernel_checkpoint),
+        "kernel_model_version": checkpoint["model_version"],
+        "data_root": str(data_root),
+        "cache_root": str(cache_root),
+        "device": str(device),
+        "initializer_observation_budget": INITIALIZER_OBSERVATION_BUDGET,
+        "initializer_trajectory_pool": "support",
+        "kernel_scales": list(initializer.scales),
+        "window_batch_sizes": WINDOW_BATCH_SIZES,
+        "targets": [
+            {"split": split, "source_num_nodes": source_num_nodes}
+            for split, source_num_nodes in targets
+        ],
+    }
+    (cache_root / "config.json").write_text(
+        json.dumps(configuration, indent=2), encoding="utf-8"
+    )
+    print(f"[INIT] Kernel checkpoint: {kernel_checkpoint}", flush=True)
+    print(f"[INIT] Cache output: {cache_root}", flush=True)
+
+    target_summaries = []
+    for split, source_num_nodes in targets:
+        target_started = perf_counter()
         dataset = LargeGraphContinuousDataset(
             split=split,
-            data_root=DATA_ROOT,
+            data_root=data_root,
             support_observation_budget=INITIALIZER_OBSERVATION_BUDGET,
             query_observation_budget=INITIALIZER_OBSERVATION_BUDGET,
             source_num_nodes_filter=source_num_nodes,
@@ -129,28 +174,37 @@ def main() -> None:
         )
         for sample_index in progress:
             metadata = dataset.sample_metadata(sample_index)
-            path = initialization_cache_path(CACHE_ROOT, dataset, sample_index)
-            if path.is_file():
-                load_initialization_cache(
-                    CACHE_ROOT, dataset, sample_index, KERNEL_CHECKPOINT
-                )
-                cache_status = "reused"
-            else:
-                support_x = dataset.load_support_x(sample_index).to(device)
-                initialization = initializer(support_x, WINDOW_BATCH_SIZES)
-                save_initialization_cache(
-                    CACHE_ROOT,
-                    dataset,
-                    sample_index,
-                    KERNEL_CHECKPOINT,
-                    _cache_tensors(initialization),
-                )
-                cache_status = "generated"
+            support_x = dataset.load_support_x(sample_index).to(device)
+            initialization = initializer(support_x, WINDOW_BATCH_SIZES)
+            save_initialization_cache(
+                cache_root,
+                dataset,
+                sample_index,
+                kernel_checkpoint,
+                _cache_tensors(initialization),
+            )
             progress.set_postfix(
                 dynamics=metadata["dynamics"],
                 N=metadata["num_nodes"],
-                cache=cache_status,
+                cache="generated",
             )
+        target_summaries.append({
+            "split": split,
+            "source_num_nodes": source_num_nodes,
+            "generated_samples": len(dataset),
+            "elapsed_seconds": perf_counter() - target_started,
+        })
+
+    summary = {
+        "completed_at": datetime.now().astimezone().isoformat(),
+        "generated_samples": sum(row["generated_samples"] for row in target_summaries),
+        "elapsed_seconds": perf_counter() - started,
+        "targets": target_summaries,
+    }
+    (cache_root / "summary.json").write_text(
+        json.dumps(summary, indent=2), encoding="utf-8"
+    )
+    print(f"[INIT] Generated {summary['generated_samples']} caches in {cache_root}")
 
 
 if __name__ == "__main__":

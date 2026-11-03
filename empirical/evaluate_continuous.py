@@ -36,8 +36,8 @@ from modeling.dynamics_continuous import (  # noqa: E402
     SharedContinuousPairwiseDynamics,
     continuous_dynamics_prediction_loss,
 )
-from modeling.large_refiner import SharedLargeGraphRefiner  # noqa: E402
-from empirical.graph_io import NETWORKS, attach_network_metadata
+from empirical.refiner import EmpiricalLargeGraphRefiner as SharedLargeGraphRefiner  # noqa: E402
+from empirical.graph_io import NETWORKS, SKIPPED_INFERENCE_NETWORKS, attach_network_metadata
 from empirical.reporting import (
     add_swanlab_arguments, aggregate, complete_records, network_macro,
     publish, sample_figures,
@@ -205,7 +205,7 @@ def _evaluate_target(
         support_observation_budget=INITIALIZER_OBSERVATION_BUDGET,
         query_observation_budget=DYNAMICS_OBSERVATION_BUDGET,
     )
-    attach_network_metadata(dataset, network)
+    attach_network_metadata(dataset, network, SKIPPED_INFERENCE_NETWORKS)
     output_dir = output_root
     if output_dir.exists() and any(output_dir.iterdir()):
         raise FileExistsError(f"result directory is not empty: {output_dir}; choose --output-dir")
@@ -491,8 +491,14 @@ def main() -> None:
     args = parser.parse_args()
     DATA_ROOT = args.data_root.resolve()
     INITIALIZATION_CACHE_ROOT = args.cache_root.resolve()
-    KERNEL_CHECKPOINT = args.kernel_checkpoint.resolve()
-    checkpoint_path = args.checkpoint.resolve()
+    KERNEL_CHECKPOINT = args.kernel_checkpoint.expanduser()
+    if not KERNEL_CHECKPOINT.is_absolute():
+        KERNEL_CHECKPOINT = PROJECT_ROOT / KERNEL_CHECKPOINT
+    KERNEL_CHECKPOINT = KERNEL_CHECKPOINT.resolve()
+    checkpoint_path = args.checkpoint.expanduser()
+    if not checkpoint_path.is_absolute():
+        checkpoint_path = PROJECT_ROOT / checkpoint_path
+    checkpoint_path = checkpoint_path.resolve()
     output_root = args.output_dir.resolve()
 
     device = torch.device(args.device)
