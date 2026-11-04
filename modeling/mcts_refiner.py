@@ -176,7 +176,7 @@ class IncrementalDynamicsScorer:
     """One-owner mutable cache around a shared, already frozen predictor.
 
     Encodings and PreparedScore tensors may be shared READ ONLY. Every worker
-    has its own scorer, cache, counters and preassigned evaluation quota.
+    has its own scorer, cache and counters. Optional limits are for other callers.
     Constructors never change model mode or parameters. Every BCE computation,
     including prepare/full_score, counts once; cache hits do not count.
     """
@@ -276,12 +276,12 @@ class IncrementalDynamicsScorer:
 @dataclass
 class SearchConfig:
     window_size: int = 20
-    num_agents: int = 4
+    num_agents: int = 24  # Concurrent workers, not windows per round.
     top_k_plans: int = 5
     mcts_simulations: int = 64
     max_edit_depth: int = 3
-    patience: int = 20
-    max_evaluations: int = 20000
+    patience: int = 5
+    remove_batch_size: int = 20
     lambda_sparse: float | None = None
     exploration: float = 1.0
     widening: float = 1.5
@@ -296,11 +296,11 @@ class SearchConfig:
                 or len(set(self.enabled_operations)) != len(self.enabled_operations)
                 or any(operation not in OPERATIONS for operation in self.enabled_operations)):
             raise ValueError("enabled_operations must be a nonempty unique subset of ADD, REMOVE, REPLACE")
-        for name in ("num_agents", "top_k_plans", "mcts_simulations", "max_edit_depth", "patience"):
+        for name in ("num_agents", "top_k_plans", "mcts_simulations", "max_edit_depth", "patience", "remove_batch_size"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be positive")
-        if self.window_size < 2 or self.max_evaluations < 3:
-            raise ValueError("window_size >= 2 and max_evaluations >= 3 required")
+        if self.window_size < 2:
+            raise ValueError("window_size >= 2 required")
         # None is an unset sentinel, used while building CLI defaults. Search
         # itself requires an explicit coefficient, including explicit 0.0.
         if self.lambda_sparse is not None and (
@@ -316,7 +316,7 @@ class SearchConfig:
 def assign_edge_ownership(windows, num_nodes):
     """First containing window owns a pair permanently, across all rounds.
 
-    Window i is served by persistent agent i % num_agents in refine_graph.
+    Workers may serve many windows; ownership belongs to the window itself.
     Overlapping windows never share an editable pair, even in different rounds.
     """
     owners = {}
@@ -369,7 +369,7 @@ class UCTNode:
 
 @dataclass(frozen=True)
 class LocalEditPlan:
-    agent_id: int
+    agent_id: int  # Legacy field name: scorer-owning worker, NOT acceptance identity.
     window_index: int
     window: tuple[int, ...]
     edit_sequence: tuple[Edit, ...]
@@ -381,7 +381,7 @@ class LocalEditPlan:
 
     def record(self):
         return {
-            "agent_id": self.agent_id, "window_index": self.window_index,
+            "agent_id": self.agent_id, "worker_id": self.agent_id, "window_index": self.window_index,
             "window": list(self.window), "edit_sequence": [asdict(edit) for edit in self.edit_sequence],
             "final_local_adjacency": self.final_local_adjacency.tolist(),
             "search_dynamics_loss": self.search_dynamics_loss,
@@ -448,11 +448,11 @@ def local_search(snapshot, window, owned_edges, agent_id, window_index, scorer, 
         evaluations_before = scorer.evaluations
         loss = scorer.score_edits(snapshot, sequence)
         # Attribute an uncached candidate evaluation to its newly appended edit,
-        # not every prefix operation. Cache hits and failed quota calls add zero.
+        # not every prefix operation. Cache hits add zero.
         evaluated[edit.operation] += scorer.evaluations - evaluations_before
         # Record only AFTER successful scoring, including cache hits. A scored
-        # prefix is itself a complete candidate graph even if a later rollout
-        # transition exhausts the quota; that does not complete the simulation.
+        # prefix is itself a complete candidate graph. Coverage is diagnostic;
+        # no evaluation limit truncates a Stage-2 simulation.
         evaluated_pairs.update(edge for item in sequence for edge in (item.old, item.new)
                                if edge is not None)
         touched = node.touched | frozenset(edge for edge in (edit.old, edit.new) if edge is not None)
@@ -486,38 +486,35 @@ def local_search(snapshot, window, owned_edges, agent_id, window_index, scorer, 
                 completed += 1
             break
         node, path = root, [root]
-        try:
-            # Current graph = immutable snapshot + this node's edit_sequence.
-            # Untouched edges still match the snapshot for action generation.
-            while not terminal(node):
-                untried = actions(node)
-                width = max(1, math.ceil(config.widening * math.sqrt(node.visits + 1)))
-                if any(untried.values()) and len(node.children) < width:
-                    edit = pop_untried(node)
-                    child = advance(node, edit)
-                    node.children[edit] = child
-                    if edit is not None:
-                        expanded[edit.operation] += 1
-                    node = child
-                    path.append(node)
-                    break
-                node = max(node.children.values(), key=lambda child: uct_score(child, node.visits))
+        # Current graph = immutable snapshot + this node's edit_sequence.
+        # Untouched edges still match the snapshot for action generation.
+        while not terminal(node):
+            untried = actions(node)
+            width = max(1, math.ceil(config.widening * math.sqrt(node.visits + 1)))
+            if any(untried.values()) and len(node.children) < width:
+                edit = pop_untried(node)
+                child = advance(node, edit)
+                node.children[edit] = child
+                if edit is not None:
+                    expanded[edit.operation] += 1
+                node = child
                 path.append(node)
-            # Complete the whole plan before ranking it. Rollout intermediates
-            # are not advertised as complete plans if the quota expires.
-            final = node
-            while not terminal(final):
-                pools = window_actions(snapshot.cpu_adjacency, owned_edges, final.touched, rng,
-                                       config.replacement_candidates, config.enabled_operations)
-                # Rollout policy stays uniform over individual legal actions;
-                # only admission into the persistent tree is type-balanced.
-                legal = [edit for pool in pools.values() for edit in pool]
-                if final.depth:
-                    legal.append(None)
-                rng.shuffle(legal)
-                final = advance(final, legal.pop())
-        except BudgetExhausted:
-            break
+                break
+            node = max(node.children.values(), key=lambda child: uct_score(child, node.visits))
+            path.append(node)
+        # Complete the whole plan before ranking it; intermediates are not
+        # advertised as finished rollout plans.
+        final = node
+        while not terminal(final):
+            pools = window_actions(snapshot.cpu_adjacency, owned_edges, final.touched, rng,
+                                   config.replacement_candidates, config.enabled_operations)
+            # Rollout policy stays uniform over individual legal actions;
+            # only admission into the persistent tree is type-balanced.
+            legal = [edit for pool in pools.values() for edit in pool]
+            if final.depth:
+                legal.append(None)
+            rng.shuffle(legal)
+            final = advance(final, legal.pop())
         completed += 1
         final_objective = objective(final.dynamics_loss, final.complexity, config.lambda_sparse)
         reward = base - final_objective
@@ -543,7 +540,7 @@ def local_search(snapshot, window, owned_edges, agent_id, window_index, scorer, 
             final.depth, {operation: plan_attempts[operation] for operation in OPERATIONS},
         ))
     return plans, {
-        "agent_id": agent_id, "window_index": window_index, "window": list(window),
+        "agent_id": agent_id, "worker_id": agent_id, "window_index": window_index, "window": list(window),
         "owned_edges": [list(edge) for edge in sorted(owned_edges)],
         "completed_simulations": completed, "complete_candidate_count": len(candidates),
         "evaluated_pairs": [list(edge) for edge in sorted(evaluated_pairs)],
@@ -564,7 +561,7 @@ def local_search(snapshot, window, owned_edges, agent_id, window_index, scorer, 
 
 
 def coordinate_global(current, current_loss, plans, owned_by_window, selector,
-                      config, round_number, remaining, cpu_adjacency, evaluator="gnn"):
+                      config, round_number, cpu_adjacency, evaluator="gnn"):
     """Greedily accept whole plans, with fresh full-global evaluation each step."""
     pending = list(enumerate(plans))
     if any(edit.operation not in config.enabled_operations
@@ -574,31 +571,30 @@ def coordinate_global(current, current_loss, plans, owned_by_window, selector,
     accepted, history = [], []
     degree_sum = int(cpu_adjacency.sum(dtype=np.int64))
     current_objective = objective(current_loss, degree_sum / len(current), config.lambda_sparse)
-    budget_stopped = False
     if not pending:
         history.append({"round": round_number, "step": 0,
                         "objective_before": current_objective, "candidates": [],
                         "accepted_plan_id": None, "stop_reason": "no_complete_plans"})
     while pending:
-        # Leave one evaluation for the mandatory post-acceptance full forward.
-        # Do not choose a winner from an incompletely evaluated candidate set.
-        if remaining() < len(pending) + 1:
-            budget_stopped = True
-            history.append({"round": round_number, "step": len(history) + 1,
-                            "objective_before": current_objective, "candidates": [],
-                            "accepted_plan_id": None, "stop_reason": "budget_exhausted"})
-            break
         trials = []
         best = None
         for plan_id, plan in pending:
-            changes = edge_changes(cpu_adjacency, plan.edit_sequence, plan.window,
-                                   owned_by_window[plan.window_index])
+            try:
+                changes = edge_changes(cpu_adjacency, plan.edit_sequence, plan.window,
+                                       owned_by_window[plan.window_index])
+            except ValueError:
+                # A preceding REMOVE batch can invalidate a mixed plan. Keep
+                # complete plans atomic; never discard individual edits.
+                trials.append({"plan_id": plan_id, "window_index": plan.window_index,
+                               "valid": False, "reason": "conflict_with_current_graph"})
+                continue
             candidate = apply_plan(current, plan.edit_sequence, plan.window,
                                    owned_by_window[plan.window_index], cpu_adjacency)
             loss = selector.full_score(candidate)
             candidate_degree_sum = degree_sum + 2 * sum(sign for _, _, sign in changes)
             score = objective(loss, candidate_degree_sum / len(current), config.lambda_sparse)
             trials.append({"plan_id": plan_id, "agent_id": plan.agent_id,
+                           "worker_id": plan.agent_id, "window_index": plan.window_index,
                            loss_key: loss, "global_objective": score,
                            "improvement": current_objective - score})
             if score < current_objective - 1e-12 and (best is None or score < best[0]):
@@ -625,7 +621,8 @@ def coordinate_global(current, current_loss, plans, owned_by_window, selector,
         updated_cpu.setflags(write=False)
         cpu_adjacency = updated_cpu
         event = {
-            "round": round_number, "agent_id": plan.agent_id, "plan_id": plan_id,
+            "round": round_number, "kind": "complete_plan",
+            "agent_id": plan.agent_id, "worker_id": plan.agent_id, "plan_id": plan_id,
             "window_index": plan.window_index, "window": list(plan.window),
             "edit_sequence": [asdict(edit) for edit in plan.edit_sequence],
             ("nll_before" if evaluator == "query_fitted_transition" else "selection_loss_before"): previous_loss,
@@ -635,51 +632,125 @@ def coordinate_global(current, current_loss, plans, owned_by_window, selector,
         accepted.append(event)
         step.update({"accepted_plan_id": plan_id, "accepted_agent_id": plan.agent_id,
                      "objective_after": current_objective, loss_key: current_loss})
-        # At most one complete plan per agent per round. Other agents' gains
-        # are recomputed from the NEW current graph at the top of this loop.
-        pending = [(index, other) for index, other in pending if other.agent_id != plan.agent_id]
-    return current, current_loss, accepted, history, budget_stopped
+        # At most one complete plan per WINDOW per round. A worker may serve
+        # many windows; all other windows are reconsidered on the NEW graph.
+        pending = [(index, other) for index, other in pending if other.window_index != plan.window_index]
+    return current, current_loss, accepted, history
 
 
-def allocate_round_budget(window_indices, owned_by_window, config, available_budget):
-    """Reserve complete greedy coordination BEFORE assigning worker quotas.
 
-    n groups of up to K plans need at most K*n*(n+1)/2 candidate forwards,
-    plus n post-acceptance forwards. The current selection loss is already
-    known. Context preparation and final reporting are reserved by the caller.
+def coordinate_remove_batches(current, current_loss, plans, selector, config,
+                              round_number):
+    """Joint REMOVE scoring, immediate commits, recursive retry on the NEW graph.
 
-    Each nonempty worker gets enough uncached scores to finish its first
-    rollout: at most min(max_edit_depth, owned_pairs) graph edits. STOP or a
-    REPLACE can shorten that rollout, but neither is assumed for this bound.
+    Only pure REMOVE plans enter this path. Mixed plans remain indivisible and
+    are returned to coordinate_global. Edges are deduplicated in MCTS rank order.
     """
-    for n in range(len(window_indices), 0, -1):
-        batch = window_indices[:n]
-        minimum_quotas = [min(config.max_edit_depth, len(owned_by_window[index]))
-                          for index in batch]
-        # Reduce K to one before reducing the number of workers. Once worker
-        # reduction is necessary, keep K=1 to preserve the requested priority.
-        top_k_options = range(config.top_k_plans, 0, -1) if n == len(window_indices) else (1,)
-        for top_k in top_k_options:
-            selection_reserve = top_k * n * (n + 1) // 2 + n
-            local_budget = available_budget - selection_reserve
-            if local_budget < sum(minimum_quotas):
-                continue
-            extra = local_budget - sum(minimum_quotas)
-            quotas = [minimum + extra // n + int(position < extra % n)
-                      for position, minimum in enumerate(minimum_quotas)]
-            return {
-                "window_indices": batch, "effective_num_agents": n,
-                "effective_top_k": top_k,
-                "local_search_budget_reserved": local_budget,
-                "global_selection_budget_reserved": selection_reserve,
-                "local_quotas": quotas,
-            }
-    return None
+    # A new coordination call prepares a fresh structure identity. Cached scores
+    # from previous calls cannot be reused, even if no batch was accepted there.
+    selector.cache.clear()
+    stats = {
+        "remove_batch_size": config.remove_batch_size,
+        "remove_batches_attempted": 0, "remove_batches_accepted": 0,
+        "remove_batches_rejected": 0, "remove_edges_proposed": 0,
+        "remove_edges_accepted": 0, "remove_edges_rejected": 0,
+        "remove_batch_split_count": 0, "remove_batch_size_distribution": {},
+        "remove_batch_nll_delta": [],
+    }
+    history, accepted = [], []
+    remaining_plans = [plan for plan in plans
+                       if not all(edit.operation == "REMOVE" for edit in plan.edit_sequence)]
+    sources = {}
+    cpu = cpu_snapshot(current)
+    ranked = sorted(plans, key=lambda plan: (
+        plan.search_objective, plan.depth, plan.window_index,
+        edge_changes(cpu, plan.edit_sequence),
+    ))
+    for plan in ranked:
+        if not all(edit.operation == "REMOVE" for edit in plan.edit_sequence):
+            continue
+        for edit in plan.edit_sequence:
+            edge = edit.old
+            if edge not in sources and cpu[edge[0], edge[1]]:
+                sources[edge] = {"window_index": plan.window_index, "worker_id": plan.agent_id}
+    edges = list(sources)
+    stats["remove_edges_proposed"] = len(edges)
+    if not edges:
+        return current, current_loss, remaining_plans, accepted, history, stats
+    # Selector observes the complete selection pool (full Query in empirical
+    # mode). Parameters/table are frozen; only graph-dependent caches change.
+    prepared = selector.prepare(current)
+
+    def process(batch, split_depth=0):
+        nonlocal current, current_loss, prepared, cpu
+        # Every proposed edge belongs to exactly one initial batch. Recursive
+        # children are disjoint, so no already processed unchanged set is retried.
+        batch = [edge for edge in batch if cpu[edge[0], edge[1]]]
+        if not batch:
+            return
+        edits = tuple(Edit("REMOVE", old=edge) for edge in batch)
+        before_loss = current_loss
+        before = objective(before_loss, prepared.mean_degree, config.lambda_sparse)
+        candidate_loss = selector.score_edits(prepared, edits)
+        candidate_degree = (prepared.degree_sum - 2 * len(batch)) / len(current)
+        candidate_objective = objective(candidate_loss, candidate_degree, config.lambda_sparse)
+        candidate = None
+        # Keep the independent complete evaluator before a real commit.
+        if candidate_objective < before - 1e-12:
+            candidate = apply_plan(current, edits, None, None, cpu)
+            candidate_loss = selector.full_score(candidate)
+            candidate_objective = objective(candidate_loss, candidate_degree, config.lambda_sparse)
+        improved = candidate_objective < before - 1e-12
+        stats["remove_batches_attempted"] += 1
+        sizes = stats["remove_batch_size_distribution"]
+        sizes[str(len(batch))] = sizes.get(str(len(batch)), 0) + 1
+        stats["remove_batch_nll_delta"].append(candidate_loss - before_loss)
+        record = {
+            "round": round_number, "kind": "remove_batch",
+            "batch_id": len(history), "size": len(batch), "edges": [list(edge) for edge in batch],
+            "split_depth": split_depth, "split_count": 0, "accepted": improved,
+            "nll_before": before_loss, "nll_candidate": candidate_loss,
+            "nll_delta": candidate_loss - before_loss,
+            "objective_before": before, "candidate_objective": candidate_objective,
+        }
+        history.append(record)
+        if improved:
+            # Immediate commit. Subsequent failures never roll this graph back.
+            current, current_loss = candidate, candidate_loss
+            selector.cache.clear()
+            prepared = selector.prepare(current)
+            cpu = prepared.cpu_adjacency
+            stats["remove_batches_accepted"] += 1
+            stats["remove_edges_accepted"] += len(batch)
+            accepted.append({
+                "round": round_number, "kind": "remove_batch", "batch_id": record["batch_id"],
+                "window_indices": sorted({sources[edge]["window_index"] for edge in batch}),
+                "edit_sequence": [asdict(edit) for edit in edits],
+                "edit_sources": [sources[edge] for edge in batch],
+                "nll_before": before_loss, "nll_after": current_loss,
+                "objective_before": before, "objective_after": candidate_objective,
+            })
+        else:
+            stats["remove_batches_rejected"] += 1
+            if len(batch) > 1:
+                stats["remove_batch_split_count"] += 1
+                record["split_count"] = 1
+                middle = len(batch) // 2
+                process(batch[:middle], split_depth + 1)
+                # The first half may have committed. Read the NEW prepared
+                # counts, losses and graph when evaluating the second half.
+                process(batch[middle:], split_depth + 1)
+            else:
+                stats["remove_edges_rejected"] += 1
+
+    for start in range(0, len(edges), config.remove_batch_size):
+        process(edges[start:start + config.remove_batch_size])
+    return current, current_loss, remaining_plans, accepted, history, stats
 
 
 def refine_graph(model, initial, routing_scores, search_query, selection_query,
                  config: SearchConfig, progress=None, *, scorer_factory=None, evaluator="gnn"):
-    """Parallel search with distinct coverage, round reservations and dynamic patience."""
+    """One round searches ALL windows, then commits improving batches/plans."""
     started = time.perf_counter()
     if config.lambda_sparse is None:
         raise ValueError("lambda_sparse must be explicitly configured; use 0.0 for the ablation")
@@ -687,150 +758,132 @@ def refine_graph(model, initial, routing_scores, search_query, selection_query,
     current = initial.detach().to(dtype=torch.float32).clone()
     windows, _, routing_statistics = build_full_coverage_windows(routing_scores, config.window_size)
     window_count = len(windows)
-    total_possible_pairs = len(current) * (len(current) - 1) // 2
+    if not window_count:
+        raise ValueError("routing must return at least one window")
     owned_by_window = assign_edge_ownership(windows, len(current))
-    # Diagnostic only; updated with the actual worker count of each started round.
-    rounds_per_full_pass = math.ceil(window_count / config.num_agents)
+    worker_count = min(config.num_agents, window_count)
     loss_name = "nll" if evaluator == "query_fitted_transition" else "bce"
     if scorer_factory is None:
         model.eval().requires_grad_(False)
         search = IncrementalDynamicsScorer(model, search_query)
         selector = IncrementalDynamicsScorer(model, selection_query)
-        agent_scorers = [
+        worker_scorers = [
             IncrementalDynamicsScorer(model, search_query, encoded=search.encoded)
-            for _ in range(config.num_agents)
+            for _ in range(worker_count)
         ]
     else:
         search = scorer_factory(search_query)
         selector = scorer_factory(selection_query)
-        agent_scorers = [scorer_factory(search_query) for _ in range(config.num_agents)]
+        worker_scorers = [scorer_factory(search_query) for _ in range(worker_count)]
+    scorers = (search, selector, *worker_scorers)
+    # Optional scorer limits exist for other callers, never for this Stage-2.
+    for scorer in scorers:
+        scorer.max_evaluations = None
     prepared = search.prepare(current)
     initial_search_loss = prepared.loss
     initial_degree_sum = prepared.degree_sum
-    current_degree_sum = initial_degree_sum
     current_loss = selector.full_score(current)
-    initial_selection_evaluations = selector.evaluations
     initial_selection_loss = current_loss
     initial_objective = objective(current_loss, prepared.mean_degree, config.lambda_sparse)
     search_history, agent_history, global_history, edit_history = [], [], [], []
-    returned_counts, accepted_counts, attempts = Counter(), Counter(), Counter()
-    pool_sizes, expanded_operations, evaluated_operations = Counter(), Counter(), Counter()
-    # Empty windows need no search and are complete from the start.
-    visited_windows = {i for i, owned in enumerate(owned_by_window) if not owned}
-    window_completions = [0] * window_count
+    attempts, pool_sizes, expanded_operations, evaluated_operations = (Counter() for _ in range(4))
+    returned_counts, accepted_counts = Counter(), Counter()
     evaluated_pairs = set()
-    cursor = stale = round_number = 0
-    first_full_window_coverage_round = 0 if len(visited_windows) == window_count else None
-    context_dirty = False
-    stop_reason = None
-    budget_exhausted = False
-    budget_failure = None
-    reserved_totals = Counter()
-    effective_num_agents = 0
-    effective_top_k = None  # No effective K exists until a feasible round starts.
+    total_possible_pairs = len(current) * (len(current) - 1) // 2
+    completed_rounds = stale = 0
+    remove_history = []
+    remove_totals = Counter()
+    remove_sizes = Counter()
+    remove_nll_deltas = []
 
     def evaluation_count():
-        # Read worker counters only while idle or after every future has joined.
-        return search.evaluations + selector.evaluations + sum(s.evaluations for s in agent_scorers)
+        # Called only while workers are idle or after every future is joined.
+        return sum(scorer.evaluations for scorer in scorers)
 
-    def remaining():
-        # This final reporting evaluation can never be spent by either search phase.
-        return config.max_evaluations - 1 - evaluation_count()
-
-    def coverage_statistics():
-        candidate_coverage = len(evaluated_pairs) / total_possible_pairs
-        window_coverage = len(visited_windows) / window_count
-        complete = len(visited_windows) == window_count
-        completed_passes = min(
-            (window_completions[i] for i, owned in enumerate(owned_by_window) if owned),
-            default=0,
-        )
+    def nll_counts():
         return {
-            "total_windows": window_count, "completed_windows": len(visited_windows),
-            "window_coverage": window_coverage,
-            "total_possible_pairs": total_possible_pairs,
-            "evaluated_candidate_pairs": len(evaluated_pairs),
-            "candidate_pair_coverage": candidate_coverage,
-            "completed_window_passes": completed_passes,
-            "full_window_coverage_completed": complete,
-            # Preserve old names, with pair metrics now denoting actual scored pairs.
-            "pair_coverage": candidate_coverage, "actual_pair_coverage": candidate_coverage,
-            "actual_window_coverage": window_coverage,
-            "whether_full_coverage_completed": complete, "full_coverage_completed": complete,
+            "incremental_nll_evaluations": sum(
+                getattr(scorer, "incremental_nll_evaluation_count", 0) for scorer in scorers),
+            "full_nll_evaluations": sum(
+                getattr(scorer, "full_nll_evaluation_count", 0) for scorer in scorers),
         }
 
-    with ThreadPoolExecutor(max_workers=config.num_agents, thread_name_prefix="local-mcts") as executor:
-        while True:
-            # Patience is a normal stop, checked before planning or preparing
-            # another round, even if the remaining evaluation budget is low.
-            if first_full_window_coverage_round is not None and stale >= config.patience:
-                stop_reason = "no_improvement"
-                break
-            candidate_indices = list(range(cursor, min(cursor + config.num_agents, window_count)))
-            context_reserve = int(context_dirty)
-            available_budget = remaining() - context_reserve
-            allocation = allocate_round_budget(
-                candidate_indices, owned_by_window, config, available_budget,
-            )
-            if allocation is None:
-                # Do not prepare a new context or launch any worker unless a
-                # complete local rollout AND complete coordination can be funded.
-                budget_exhausted = True
-                stop_reason = "budget_exhausted"
-                budget_failure = {
-                    "attempted_round": round_number + 1,
-                    "available_budget": remaining(),
-                    "search_context_budget_required": context_reserve,
-                    "minimum_local_search_budget": min(
-                        config.max_edit_depth, len(owned_by_window[candidate_indices[0]])),
-                    "minimum_global_selection_budget": 2,  # n=K=1
-                }
-                break
-            round_number += 1
-            batch = allocation["window_indices"]
-            quotas = allocation["local_quotas"]
-            effective_num_agents = allocation["effective_num_agents"]
-            effective_top_k = allocation["effective_top_k"]
-            rounds_per_full_pass = math.ceil(window_count / effective_num_agents)
-            round_config = replace(config, top_k_plans=effective_top_k)
-            local_reserve = allocation["local_search_budget_reserved"]
-            selection_reserve = allocation["global_selection_budget_reserved"]
-            reserved_totals["local"] += local_reserve
-            reserved_totals["global"] += selection_reserve
-            local_before = sum(s.evaluations for s in agent_scorers)
-            selection_before = selector.evaluations
+    def device_statistics():
+        if evaluator != "query_fitted_transition":
+            return {}
+        device = search.device
+        gpu = device.type == "cuda"
+        # Read diagnostics only after workers join; these fields never enter
+        # objectives, UCT, candidate ranking, acceptance or patience.
+        supports = [scorer.support_statistics() for scorer in scorers]
+        lookup_count = sum(row["total_feature_lookups"] for row in supports)
+        supported_count = sum(row["supported_feature_lookups"] for row in supports)
+        active_supports = [row for row in supports if row["total_feature_lookups"]]
+        return {
+            "evaluator_device": str(device),
+            "query_device": str(search.query.current.device),
+            "transition_table_device": str(search.transition_table.probabilities.device),
+            "scorer_device": str(device),
+            "cuda_memory_allocated": torch.cuda.memory_allocated(device) if gpu else 0,
+            "cuda_memory_reserved": torch.cuda.memory_reserved(device) if gpu else 0,
+            "peak_cuda_memory_allocated": torch.cuda.max_memory_allocated(device) if gpu else 0,
+            # Each scorer counts the loss tensor's actual device at evaluation,
+            # excluding cache hits. Read counters only after workers have joined.
+            "gpu_evaluation_count": sum(scorer.gpu_evaluation_count for scorer in scorers),
+            "cpu_evaluation_count": sum(scorer.cpu_evaluation_count for scorer in scorers),
+            "total_feature_lookups": lookup_count,
+            "supported_feature_lookups": supported_count,
+            "zero_support_feature_lookups": lookup_count - supported_count,
+            "feature_support_coverage": supported_count / lookup_count if lookup_count else 0.0,
+            "minimum_feature_support": min(
+                (row["minimum_feature_support"] for row in active_supports), default=0),
+            "feature_support_sum": sum(row["feature_support_sum"] for row in supports),
+            "mean_feature_support": (
+                sum(row["feature_support_sum"] for row in supports) / lookup_count
+                if lookup_count else 0.0
+            ),
+        }
 
-            if context_dirty:
+    initial_evaluations = evaluation_count()
+
+    def search_shard(worker_id, snapshot, round_number):
+        """One submitted task owns one scorer, sequentially serving its shard."""
+        scorer = worker_scorers[worker_id]
+        results = []
+        for window_index in range(worker_id, window_count, worker_count):
+            scorer.cache.clear()
+            rng = np.random.default_rng(np.random.SeedSequence(
+                [config.seed, round_number, worker_id, window_index]))
+            proposed, record = local_search(
+                snapshot, windows[window_index], owned_by_window[window_index],
+                worker_id, window_index, scorer, config, rng,
+            )
+            results.append((window_index, worker_id, proposed, record))
+        return results
+
+    with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="local-mcts") as executor:
+        while stale < config.patience:
+            round_number = completed_rounds + 1
+            round_started = time.perf_counter()
+            evaluations_before = evaluation_count()
+            if completed_rounds:
                 prepared = search.prepare(current)
-                context_dirty = False
+            # All shards see exactly this snapshot. No graph changes until join.
             snapshot = replace(prepared, adjacency=current, cache_identity=object())
-            futures = []
-            for position, window_index in enumerate(batch):
-                agent_id = window_index % config.num_agents
-                scorer = agent_scorers[agent_id]
-                scorer.cache.clear()
-                # Sum(quotas) = available_budget - selection_reserve. No worker
-                # can borrow another worker's quota or any global reservation.
-                scorer.max_evaluations = scorer.evaluations + quotas[position]
-                rng = np.random.default_rng(np.random.SeedSequence(
-                    [config.seed, round_number, agent_id, window_index]))
-                future = executor.submit(
-                    local_search, snapshot, windows[window_index], owned_by_window[window_index],
-                    agent_id, window_index, scorer, round_config, rng,
-                )
-                futures.append((window_index, agent_id, quotas[position], future))
-            # Submit all workers first; join all before merging any mutable statistics.
-            results = [future.result() for _, _, _, future in futures]
+            before = objective(current_loss, snapshot.mean_degree, config.lambda_sparse)
+            futures = [executor.submit(search_shard, worker_id, snapshot, round_number)
+                       for worker_id in range(worker_count)]
+            results = [result for future in futures for result in future.result()]
+            results.sort(key=lambda result: result[0])
+            if [result[0] for result in results] != list(range(window_count)):
+                raise ValueError("a complete round must search each window exactly once")
             plans, records = [], []
-            for (window_index, agent_id, quota, _), (proposed, record) in zip(futures, results):
-                record["evaluation_quota"] = quota
-                record["effective_top_k"] = effective_top_k
-                record["accepted_plan_count"] = 0
+            for window_index, worker_id, proposed, record in results:
                 for plan in proposed:
-                    if (plan.agent_id != agent_id or plan.window_index != window_index
+                    if (plan.agent_id != worker_id or plan.window_index != window_index
                             or not 1 <= plan.depth <= config.max_edit_depth
                             or plan.depth != len(plan.edit_sequence)):
-                        raise ValueError("agent returned a mismatched plan")
+                        raise ValueError("worker returned a mismatched plan")
                     edge_changes(snapshot.cpu_adjacency, plan.edit_sequence,
                                  windows[window_index], owned_by_window[window_index])
                     expected = local_adjacency(snapshot.cpu_adjacency, windows[window_index],
@@ -838,189 +891,189 @@ def refine_graph(model, initial, routing_scores, search_query, selection_query,
                     if not np.array_equal(expected, plan.final_local_adjacency):
                         raise ValueError("plan edits and final local adjacency disagree")
                     plans.append(plan)
-                returned_counts[agent_id] += len(proposed)
+                returned_counts[worker_id] += len(proposed)
                 attempts.update(record["operation_attempts"])
                 pool_sizes.update(record["operation_pool_size"])
                 expanded_operations.update(record["operation_expanded"])
                 evaluated_operations.update(record["operation_evaluated"])
                 evaluated_pairs.update(tuple(edge) for edge in record["evaluated_pairs"])
                 records.append(record)
-                if record["completed_simulations"] > 0 or not owned_by_window[window_index]:
-                    visited_windows.add(window_index)
-                    window_completions[window_index] += 1
 
-            before = objective(current_loss, current_degree_sum / len(current), config.lambda_sparse)
-            # The coordinator gets its own absolute limit. It still compares the
-            # complete pending set before choosing each winner, with no cache assumption.
-            selection_limit = selection_before + selection_reserve
-            selector.max_evaluations = selection_limit
-            current, current_loss, accepted, selections, budget_stopped = coordinate_global(
-                current, current_loss, plans, owned_by_window, selector, round_config, round_number,
-                lambda: selection_limit - selector.evaluations, snapshot.cpu_adjacency,
-                evaluator=evaluator,
+            current, current_loss, pending, batch_accepted, batch_records, batch_stats = coordinate_remove_batches(
+                current, current_loss, plans, selector, config, round_number,
             )
-            selector.max_evaluations = None
-            # Reservations are not charges: fewer returned plans, cache hits,
-            # or early rejection leave their unused allowance available next round.
-            local_used = sum(s.evaluations for s in agent_scorers) - local_before
-            selection_used = selector.evaluations - selection_before
-            unused_reserved = local_reserve + selection_reserve - local_used - selection_used
-            context_dirty = bool(accepted)
-            current_degree_sum += 2 * sum(
-                int(edit["new"] is not None) - int(edit["old"] is not None)
-                for event in accepted for edit in event["edit_sequence"]
+            # Pure REMOVE plans were processed by the batching path. Mixed and
+            # REPLACE plans retain their complete sequences and original greedy
+            # best-improvement selection, now keyed by WINDOW rather than worker.
+            current, current_loss, plan_accepted, selections = coordinate_global(
+                current, current_loss, pending, owned_by_window, selector, config,
+                round_number, cpu_snapshot(current), evaluator=evaluator,
             )
+            accepted = batch_accepted + plan_accepted
             edit_history.extend(accepted)
-            global_history.extend(selections)
-            for event in accepted:
-                accepted_counts[event["agent_id"]] += 1
-            for record in records:
-                record["accepted_plan_count"] = sum(event["agent_id"] == record["agent_id"] for event in accepted)
-                agent_operations = Counter(
-                    edit["operation"] for event in accepted
-                    if event["agent_id"] == record["agent_id"]
-                    for edit in event["edit_sequence"]
-                )
-                record["operation_accepted"] = {operation: agent_operations[operation] for operation in OPERATIONS}
-            agent_history.append({"round": round_number,
-                                  ("snapshot_nll" if evaluator == "query_fitted_transition" else "snapshot_search_loss"): snapshot.loss,
-                                  "agents": records})
-            after = objective(current_loss, current_degree_sum / len(current), config.lambda_sparse)
+            global_history.extend(batch_records + selections)
+            remove_history.extend(batch_records)
+            for key in ("remove_batches_attempted", "remove_batches_accepted", "remove_batches_rejected",
+                        "remove_edges_proposed", "remove_edges_accepted", "remove_edges_rejected",
+                        "remove_batch_split_count"):
+                remove_totals[key] += batch_stats[key]
+            remove_sizes.update(batch_stats["remove_batch_size_distribution"])
+            remove_nll_deltas.extend(batch_stats["remove_batch_nll_delta"])
 
-            # Only advance over windows actually assigned to this round. A reduced
-            # batch leaves every unassigned window at the front of the next batch.
-            cursor += len(batch)
-            if cursor == window_count:
-                cursor = 0
-            coverage = coverage_statistics()
-            if first_full_window_coverage_round is None:
-                stale = 0
-                if coverage["full_window_coverage_completed"]:
-                    first_full_window_coverage_round = round_number
-            else:
-                stale = 0 if accepted else stale + 1
+            # Keep worker performance statistics separate from per-window
+            # acceptance. A single worker may contribute many accepted windows.
+            accepted_by_window = {}
+            complete_plans_by_window = Counter()
+            for event in accepted:
+                if event["kind"] == "complete_plan":
+                    complete_plans_by_window[event["window_index"]] += 1
+                    accepted_counts[event["worker_id"]] += 1
+                    sources = [{"window_index": event["window_index"],
+                                "worker_id": event["worker_id"]}] * len(event["edit_sequence"])
+                else:
+                    sources = event["edit_sources"]
+                for edit, source in zip(event["edit_sequence"], sources):
+                    counts = accepted_by_window.setdefault(source["window_index"], Counter())
+                    counts[edit["operation"]] += 1
+            for record in records:
+                window_index = record["window_index"]
+                counts = accepted_by_window.get(window_index, Counter())
+                record["accepted_plan_count"] = complete_plans_by_window[window_index]
+                record["operation_accepted"] = {operation: counts[operation] for operation in OPERATIONS}
+            agent_history.append({
+                "round": round_number, "workers": worker_count,
+                ("snapshot_nll" if evaluator == "query_fitted_transition" else "snapshot_search_loss"): snapshot.loss,
+                "agents": records,
+            })
+            current_degree_sum = initial_degree_sum + 2 * sum(
+                int(edit["new"] is not None) - int(edit["old"] is not None)
+                for event in edit_history for edit in event["edit_sequence"])
+            after = objective(current_loss, current_degree_sum / len(current), config.lambda_sparse)
+            stale = 0 if accepted else stale + 1
+            # Increment only after ALL windows and BOTH coordination phases.
+            completed_rounds += 1
+            operation_accepted = Counter(edit["operation"] for event in accepted for edit in event["edit_sequence"])
+            requests = sum(scorer.requests for scorer in scorers)
+            hits = sum(scorer.hits for scorer in scorers)
             row = {
-                "round": round_number,
-                **({"nll": current_loss, "edge_count": current_degree_sum // 2} if evaluator == "query_fitted_transition" else {
-                    "selection_dynamics_loss": current_loss, f"selection_{loss_name}": current_loss,
-                }),
-                "evaluator": evaluator, "evaluator_loss_name": loss_name,
+                "round": completed_rounds, "completed_rounds": completed_rounds,
+                "total_windows": window_count, "completed_windows": len(records),
+                "window_coverage": len(records) / window_count,
+                "completed_window_passes": completed_rounds,
+                "full_window_coverage_completed": True,
+                "first_full_window_coverage_round": 1,
+                "total_possible_pairs": total_possible_pairs,
+                "evaluated_candidate_pairs": len(evaluated_pairs),
+                "candidate_pair_coverage": len(evaluated_pairs) / total_possible_pairs,
+                "round_initial_objective": before, "round_final_objective": after,
+                "round_improvement": before - after,
                 "global_objective_before": before, "global_objective": after,
-                "objective_improvement": before - after, "accepted_plan_count": len(accepted),
-                # Observation-only deltas let the evaluator reconstruct a CPU
-                # reporting graph without exposing truth to the search/scorers.
+                "objective_improvement": before - after,
+                "accepted_plan_count": len(plan_accepted),
+                "accepted_remove_batch_count": len(batch_accepted),
+                "accepted_edit_count": sum(operation_accepted.values()),
                 "accepted_edit_sequences": [event["edit_sequence"] for event in accepted],
-                **coverage,
-                "rounds_per_full_pass": rounds_per_full_pass,
-                "first_full_window_coverage_round": first_full_window_coverage_round,
-                "patience": config.patience, "final_stale": stale,
-                "no_improvement_rounds": stale, "evaluations": evaluation_count(),
-                "total_evaluation_budget": config.max_evaluations,
-                "available_budget": available_budget,
-                "search_context_budget_reserved": context_reserve,
-                "local_search_budget_reserved": local_reserve,
-                "global_selection_budget_reserved": selection_reserve,
-                "local_search_budget_used": local_used,
-                "global_selection_budget_used": selection_used,
-                "unused_reserved_budget": unused_reserved,
-                "effective_num_agents": effective_num_agents, "effective_top_k": effective_top_k,
-                "budget_exhausted": budget_stopped,
+                "operation_accepted": {operation: operation_accepted[operation] for operation in OPERATIONS},
+                "patience": config.patience, "final_stale": stale, "no_improvement_rounds": stale,
+                "effective_num_agents": worker_count, "effective_top_k": config.top_k_plans,
+                "num_workers": worker_count,
+                "evaluations": evaluation_count(),
+                "evaluations_per_round": evaluation_count() - evaluations_before,
+                "elapsed_seconds": time.perf_counter() - round_started,
+                "cache_hit_rate": hits / max(requests, 1),
+                "evaluator": evaluator, "evaluator_loss_name": loss_name,
+                "edge_count": current_degree_sum // 2,
+                **nll_counts(),
+                **device_statistics(),
+                **batch_stats,
+                **({"nll": current_loss} if evaluator == "query_fitted_transition" else {
+                    "selection_dynamics_loss": current_loss, "selection_bce": current_loss,
+                }),
             }
             search_history.append(row)
-            if progress:
+            if progress is not None:
+                # Reporting/persistence only: its return value never affects acceptance.
                 progress(row)
-            if budget_stopped:
-                budget_exhausted = True
-                stop_reason = "budget_exhausted"
-                break
 
-    # All workers have joined. This reserved evaluation cannot affect decisions.
+    final_reporting_before = evaluation_count()
     refined_search_loss = search.full_score(current)
-    accepted_operations = Counter(
-        edit["operation"] for event in edit_history for edit in event["edit_sequence"]
-    )
-    requests = sum(s.requests for s in agent_scorers)
-    hits = sum(s.hits for s in agent_scorers)
-    local_used_total = sum(s.evaluations for s in agent_scorers)
-    selection_used_total = selector.evaluations - initial_selection_evaluations
-    final_mean_degree = current_degree_sum / len(current)
-    final_objective = objective(current_loss, final_mean_degree, config.lambda_sparse)
+    accepted_operations = Counter(edit["operation"] for event in edit_history for edit in event["edit_sequence"])
+    requests = sum(scorer.requests for scorer in scorers)
+    hits = sum(scorer.hits for scorer in scorers)
+    final_degree_sum = initial_degree_sum + 2 * sum(
+        int(edit["new"] is not None) - int(edit["old"] is not None)
+        for event in edit_history for edit in event["edit_sequence"])
+    counts = nll_counts()
     summary = {
-        "configuration": asdict(config), "window_count": window_count,
-        "enabled_operations": list(config.enabled_operations),
+        "configuration": asdict(config), "enabled_operations": list(config.enabled_operations),
         "incremental_nll_enabled": config.incremental_nll_enabled,
-        "incremental_nll_evaluation_count": sum(
-            getattr(scorer, "incremental_nll_evaluation_count", 0)
-            for scorer in (search, selector, *agent_scorers)
-        ),
-        "full_nll_evaluation_count": sum(
-            getattr(scorer, "full_nll_evaluation_count", 0)
-            for scorer in (search, selector, *agent_scorers)
-        ),
+        **counts,
+        **device_statistics(),
+        "incremental_nll_evaluation_count": counts["incremental_nll_evaluations"],
+        "full_nll_evaluation_count": counts["full_nll_evaluations"],
         "evaluator": evaluator, "evaluator_loss_name": loss_name,
-        **coverage_statistics(),
-        "rounds_per_full_pass": rounds_per_full_pass,
-        "patience": config.patience, "final_stale": stale,
-        "first_full_window_coverage_round": first_full_window_coverage_round,
-        **({"initial_nll": initial_search_loss,
-            "refined_nll": refined_search_loss} if evaluator == "query_fitted_transition" else {
-            f"initial_dynamics_{loss_name}": initial_search_loss,
-            f"refined_dynamics_{loss_name}": refined_search_loss,
-            f"initial_selection_{loss_name}": initial_selection_loss,
-            f"refined_selection_{loss_name}": current_loss,
-        }),
+        **({"initial_nll": initial_search_loss, "refined_nll": refined_search_loss}
+           if evaluator == "query_fitted_transition" else {
+               "initial_dynamics_bce": initial_search_loss, "refined_dynamics_bce": refined_search_loss,
+               "initial_selection_bce": initial_selection_loss, "refined_selection_bce": current_loss,
+           }),
+        "total_windows": window_count, "window_count": window_count,
+        "completed_windows": window_count, "window_coverage": 1.0,
+        "completed_windows_per_round": [row["completed_windows"] for row in search_history],
+        "window_coverage_per_round": [row["window_coverage"] for row in search_history],
+        "completed_window_passes": completed_rounds, "full_window_coverage_completed": True,
+        "first_full_window_coverage_round": 1,
+        "total_possible_pairs": total_possible_pairs, "evaluated_candidate_pairs": len(evaluated_pairs),
+        "candidate_pair_coverage": len(evaluated_pairs) / total_possible_pairs,
+        "round_initial_objective": [row["round_initial_objective"] for row in search_history],
+        "round_final_objective": [row["round_final_objective"] for row in search_history],
+        "round_improvement": [row["round_improvement"] for row in search_history],
+        "accepted_edits_per_round": [row["accepted_edit_count"] for row in search_history],
+        "completed_rounds": completed_rounds, "patience": config.patience,
+        "no_improvement_rounds": stale, "final_stale": stale, "stop_reason": "no_improvement",
         "initial_edge_density": initial_degree_sum / (len(initial) * (len(initial) - 1)),
-        "refined_edge_density": current_degree_sum / (len(current) * (len(current) - 1)),
+        "refined_edge_density": final_degree_sum / (len(current) * (len(current) - 1)),
         "initial_mean_degree": initial_degree_sum / len(initial),
-        "refined_mean_degree": final_mean_degree,
+        "refined_mean_degree": final_degree_sum / len(current),
         "initial_global_objective": initial_objective,
-        "refined_global_objective": final_objective,
-        "global_objective_improvement": initial_objective - final_objective,
+        "refined_global_objective": objective(current_loss, final_degree_sum / len(current), config.lambda_sparse),
+        "global_objective_improvement": initial_objective - objective(
+            current_loss, final_degree_sum / len(current), config.lambda_sparse),
         "operation_pool_size": {op: pool_sizes[op] for op in OPERATIONS},
         "operation_expanded": {op: expanded_operations[op] for op in OPERATIONS},
         "operation_evaluated": {op: evaluated_operations[op] for op in OPERATIONS},
         "operation_attempts": {op: attempts[op] for op in OPERATIONS},
         "operation_accepted": {op: accepted_operations[op] for op in OPERATIONS},
-        "agent_returned_plans": {str(i): returned_counts[i] for i in range(config.num_agents)},
-        "agent_accepted_plans": {str(i): accepted_counts[i] for i in range(config.num_agents)},
+        "agent_returned_plans": {str(i): returned_counts[i] for i in range(worker_count)},
+        "agent_accepted_plans": {str(i): accepted_counts[i] for i in range(worker_count)},
         "candidate_count": sum(record["complete_candidate_count"] for row in agent_history for record in row["agents"]),
+        "remove_batch_size": config.remove_batch_size,
+        **dict(remove_totals),
+        "remove_batch_size_distribution": dict(remove_sizes),
+        "remove_batch_nll_delta": remove_nll_deltas,
+        "remove_batch_history": remove_history,
         "cache_requests": requests, "cache_hits": hits, "cache_hit_rate": hits / max(requests, 1),
         "total_evaluations": evaluation_count(),
-        "local_candidate_evaluations": local_used_total, "local_search_evaluations": local_used_total,
+        "initial_evaluations": initial_evaluations,
+        "final_reporting_evaluations": evaluation_count() - final_reporting_before,
+        "local_candidate_evaluations": sum(scorer.evaluations for scorer in worker_scorers),
+        "local_search_evaluations": sum(scorer.evaluations for scorer in worker_scorers),
         "global_selection_evaluations": selector.evaluations,
-        "search_context_evaluations": search.evaluations, "selection_evaluations": selector.evaluations,
-        "total_evaluation_budget": config.max_evaluations,
-        "local_search_budget_reserved": reserved_totals["local"],
-        "global_selection_budget_reserved": reserved_totals["global"],
-        "local_search_budget_used": local_used_total,
-        "global_selection_budget_used": selection_used_total,
-        "initial_global_selection_evaluations": initial_selection_evaluations,
-        "unused_reserved_budget": reserved_totals["local"] + reserved_totals["global"] - local_used_total - selection_used_total,
-        "unspent_evaluation_budget": config.max_evaluations - evaluation_count(),
-        "effective_num_agents": effective_num_agents, "effective_top_k": effective_top_k,
-        "budget_exhausted": budget_exhausted, "budget_failure": budget_failure,
-        "budget_accounting": "Summary reserved/unused fields sum per-round reservation events. Unused allowance is released, so cumulative reservations may exceed the physical budget. Actual usage plus context and initial selection evaluations equals total_evaluations.",
-        "evaluation_budget_semantics": (
-            "All Stage-2 graph loss computations: context preparation, uncached local candidates, "
-            "global selection, post-acceptance full evaluation, final reporting. "
-            + ("Every evaluator uses full Query." if evaluator == "query_fitted_transition"
-               else "Independent reporting is separate.")
-        ),
-        "pair_coverage_semantics": "A unique unordered pair appearing in any successfully scored complete candidate graph, including scored prefixes and cache hits; not independent testing or exhaustive exploration of that pair.",
-        "operation_count_semantics": "Attempts count local proposed transitions including cache hits and quota-exhausting attempts; accepted counts whole-plan operations committed globally. Plan attempts describe its complete sequence.",
-        "operation_expansion_semantics": (
-            "Pool size sums initial candidate counts over lazily initialized tree nodes, including deeper nodes; "
-            "agent operation_root_pool_size records only its initial root pools. Rollout-only pools are excluded. "
-            "Expanded counts successful edit children attached to the tree, excluding rollout-only steps and STOP. "
-            "Evaluated counts uncached local candidate computations in expansion and rollout, attributed to the last "
-            "appended operation; cache hits, quota failures and global selection calls are excluded. "
-            "Same edits in distinct tree states are distinct candidates."
-        ),
+        "selection_evaluations": selector.evaluations, "search_context_evaluations": search.evaluations,
+        "evaluations_per_round": [row["evaluations_per_round"] for row in search_history],
+        "elapsed_seconds_per_round": [row["elapsed_seconds"] for row in search_history],
+        "effective_num_agents": worker_count, "effective_top_k": config.top_k_plans,
+        "num_workers": worker_count,
+        "evaluation_count_semantics": "Counts only; no Stage-2 limit. Includes contexts, local candidates, joint removal scores, full global evaluations and final reporting. Sum(evaluations_per_round) + initial_evaluations + final_reporting_evaluations = total_evaluations. Cache hits do not count.",
+        "pair_coverage_semantics": "Unique pairs participating in successfully scored local candidates, including cache hits; independent from full-window scheduling coverage.",
+        "operation_count_semantics": "Attempts include local expansion and rollout requests, including cache hits. Evaluated counts uncached local scoring by appended operation. Accepted counts edits actually committed by removal batches or complete plans.",
+        "operation_expansion_semantics": "Pool sizes sum lazily initialized tree pools; root pool sizes are recorded per window. Expanded counts tree children, excluding rollout and STOP.",
+        "remove_batch_semantics": "Pure REMOVE plans contribute unique edges. Batch deltas are joint candidate-minus-current losses. Rejected parent batches may contain later accepted children; rejected edges count terminal singleton failures.",
         "routing": routing_statistics,
-        "ownership": "Pair -> first containing window i -> persistent agent i % num_agents",
-        "completed_rounds": round_number, "stop_reason": stop_reason,
-        "search_seconds": time.perf_counter() - started,
+        "ownership": "Each pair belongs to its first containing window; worker IDs only identify scorer owners.",
+        "total_search_seconds": time.perf_counter() - started,
     }
+    summary["search_seconds"] = summary["total_search_seconds"]
     return {
         "initial_adjacency": initial.detach().cpu(), "refined_adjacency": current.detach().cpu(),
         "search_history": search_history, "agent_history": agent_history,

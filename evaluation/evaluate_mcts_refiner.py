@@ -30,7 +30,7 @@ from modeling.mcts_refiner import (
     refine_graph, split_query_rollouts,
 )
 from modeling.empirical_sis_scorer import (
-    EmpiricalSISTransitionScorer, FrozenTransitionTable, SISTransitions,
+    EmpiricalLocalTransitionScorer, FrozenLocalTransitionTable, LocalTransitions,
 )
 
 
@@ -71,6 +71,29 @@ def select_validation_threshold(dataset, indices, cache_root, kernel):
 
 def save_result(output, result):
     output.mkdir(parents=True, exist_ok=False)
+    table = result.pop("empirical_local_transition_table", None)
+    if table is not None:
+        artifact = output / "empirical_local_transition_table.pt"
+        try:
+            # One post-search export in the main thread. Only the persistent
+            # table tensors are copied; no Query or candidate state is saved.
+            payload = {
+                name: getattr(table, name).detach().cpu()
+                for name in ("feature_keys", "probabilities", "counts", "support_counts",
+                             "p_base", "log_one", "log_zero", "log_base_one", "log_base_zero")
+            }
+            payload.update({
+                "alpha": table.alpha,
+                "probability_clip": table.probability_clip,
+                "transition_count": table.transition_count,
+                "num_nodes": table.num_nodes,
+                "statistics_backend": table.statistics_backend,
+                "feature_index": "s*Q + d*(d+1)//2 + k; Q=N*(N+1)//2",
+            })
+            torch.save(payload, artifact)
+        except Exception as error:
+            raise RuntimeError(f"Failed to save empirical transition table: {artifact}") from error
+        result["summary"]["transition_table_artifact"] = artifact.name
     for name in ("initial_adjacency", "refined_adjacency"):
         torch.save(result[name], output / f"{name}.pt")
     for name in ("search_history", "agent_history", "global_selection_history",
@@ -78,27 +101,59 @@ def save_result(output, result):
         write_json(output / f"{name}.json", result[name])
 
 
-def evaluate_sample(model, values, query, config, threshold, progress=None,
+def evaluate_sample(model, values, query_loader, config, threshold, progress=None,
                     reporting_adjacency=None, *, evaluator="gnn",
-                    empirical_alpha=20.0):
+                    empirical_alpha=20.0, empirical_fit_chunk_size=4096, round_output=None):
+    if evaluator == "empirical_sis":
+        evaluator = "empirical_local"
     initial = initial_adjacency(values["initial_logits"], threshold)
+    if reporting_adjacency is not None:
+        # Report Stage-1 reconstruction before fitting or searching Stage-2.
+        initial_metrics = structural_metrics(reporting_adjacency.detach().cpu(), initial.detach().cpu())
+        print(
+            f"[EVAL] Stage-1 initial graph: Precision={initial_metrics['precision']:.6f} "
+            f"Recall={initial_metrics['recall']:.6f} F1={initial_metrics['f1']:.6f}",
+            flush=True,
+        )
+    query = query_loader().to(initial.device)
     scorer_factory = None
     loss_name = "bce"
-    if evaluator == "empirical_sis":
-        query_transitions = SISTransitions.from_rollouts(query)
+    if evaluator == "empirical_local":
+        rollout_count = len(query)
+        if query.device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(query.device)
+        query_transitions = LocalTransitions.from_rollouts(query, device=query.device)
+        # The loader/main retain no Tensor reference. Converted float64/bool
+        # observations own their storage, so raw float32 rollouts can be freed.
+        del query
         # Fit exactly once, before any scorer/agent is created. The table and
         # observations are immutable and shared by every Stage-2 scorer.
-        transition_table = FrozenTransitionTable.fit(query_transitions, initial, alpha=empirical_alpha)
+        transition_table = FrozenLocalTransitionTable.fit(
+            query_transitions, initial, alpha=empirical_alpha,
+            chunk_size=empirical_fit_chunk_size,
+        )
+        if query_transitions.current.device.type == "cuda":
+            # Once-only initialization barrier before read-only GPU tensors are
+            # published to threads using the explicit device default stream.
+            torch.cuda.synchronize(query_transitions.current.device)
+        print(
+            f"[EVAL] Empirical Local Transition Scorer: Query device: {query_transitions.current.device}; "
+            f"transition table device: {transition_table.probabilities.device}; "
+            f"table bytes: {transition_table.storage_bytes}; "
+            f"statistics: {transition_table.statistics_backend}", flush=True,
+        )
 
         def scorer_factory(_trajectories):
             # Every local/global scorer shares the SAME immutable full Query.
             # Mutable statistics, scalar caches and counters remain instance-local.
-            return EmpiricalSISTransitionScorer(
+            return EmpiricalLocalTransitionScorer(
                 query_transitions, transition_table,
                 incremental_nll_enabled=config.incremental_nll_enabled,
             )
 
-        local_query = global_query = query
+        # Factory supplies the shared observations; refine_graph does not need
+        # the original rollouts in empirical mode.
+        local_query = global_query = None
     else:
         pools, ids = split_query_rollouts(query, config.seed)
         local_query, global_query = pools["search"], pools["selection"]
@@ -107,6 +162,9 @@ def evaluate_sample(model, values, query, config, threshold, progress=None,
     reporting_graph = initial.detach().cpu().clone() if reporting_adjacency is not None else None
 
     def report_round(row):
+        if evaluator == "empirical_local":
+            row["evaluator"] = "empirical_local"
+            row["evaluator_name"] = "Empirical Local Transition Scorer"
         if reporting_graph is not None:
             for sequence in row["accepted_edit_sequences"]:
                 for edit in sequence:
@@ -118,6 +176,11 @@ def evaluate_sample(model, values, query, config, threshold, progress=None,
             # Stored in search_history for reporting. These fields are not read
             # by candidate ranking, global acceptance, budget or patience logic.
             row.update({f"reporting_{name}": value for name, value in metrics.items()})
+        if round_output is not None:
+            round_output.mkdir(parents=True, exist_ok=True)
+            write_json(round_output / f"round_{row['round']:04d}.json", row)
+            if reporting_graph is not None:
+                torch.save(reporting_graph, round_output / f"round_{row['round']:04d}_adjacency.pt")
         if progress is not None:
             progress(row)
 
@@ -125,27 +188,44 @@ def evaluate_sample(model, values, query, config, threshold, progress=None,
         model, initial, values["lagged_correlation"], local_query,
         global_query, config, report_round,
         scorer_factory=scorer_factory,
-        evaluator="query_fitted_transition" if evaluator == "empirical_sis" else evaluator,
+        # Retain the existing generic MCTS NLL reporting route. No dynamics
+        # identifier or dynamics-specific formula enters this factory or search.
+        evaluator="query_fitted_transition" if evaluator == "empirical_local" else evaluator,
     )
     result["summary"]["initial_threshold"] = threshold
-    if evaluator == "empirical_sis":
+    if evaluator == "empirical_local":
+        # Kept outside the JSON summary. save_result exports this table once,
+        # after all scoring is complete, without changing the device tensors.
+        result["empirical_local_transition_table"] = transition_table
         result["summary"].update({
-            "probability_model": "frozen_empirical_transition_table",
+            "evaluator": "empirical_local",
+            "evaluator_name": "Empirical Local Transition Scorer",
+            "probability_model": "frozen_local_transition_table",
+            "local_features": ["current_state", "neighbor_state_one_count", "degree"],
             "probability_fit_graph": "stage1_initial_graph",
-            "probability_fit_rollouts": len(query),
+            "probability_fit_rollouts": rollout_count,
             "probability_fit_transition_count": transition_table.transition_count,
             "alpha": empirical_alpha,
             "empirical_alpha": empirical_alpha,
-            "frozen_transition_table": {
-                "probabilities_next_one": transition_table.probabilities.tolist(),
-                "counts_s_k_y": transition_table.counts.tolist(),
-                "p_base_by_state": transition_table.p_base.tolist(),
-            },
+            "empirical_fit_chunk_size": empirical_fit_chunk_size,
+            "num_nodes": transition_table.num_nodes,
+            "transition_count": transition_table.transition_count,
+            "statistics_backend": transition_table.statistics_backend,
+            "feature_table_size": transition_table.feature_keys.numel(),
+            "feature_table_storage_bytes": transition_table.storage_bytes,
+            "transition_table_storage_bytes": transition_table.storage_bytes,
+            "supported_feature_combinations": transition_table.feature_keys.numel(),
+            "feature_support_semantics": (
+                "Counts actual table lookups in computed node losses, including repeated features, "
+                "initial/context scoring and zero-support fallbacks. Cache hits and reused unchanged "
+                "node losses add no lookups. Minimum/mean support include zero-support lookups."
+            ),
+            "transition_statistics_backend": transition_table.statistics_backend,
             "nll_reduction": "sum over all nodes and full Query transitions",
             "probability_clip": transition_table.probability_clip,
             "empirical_data_pool": "full_query",
-            "empirical_rollout_count": len(query),
-            "empirical_susceptible_transitions": query_transitions.healthy_count,
+            "empirical_rollout_count": rollout_count,
+            "empirical_zero_state_transitions": query_transitions.zero_state_count,
         })
         # Rename observation-only plan fields; the MCTS plan representation and
         # ranking stay unchanged. No dataset-subset loss is reported in this mode.
@@ -172,9 +252,12 @@ def parse_args(argv=None):
         epilog="Relative paths are resolved from the RESCENE repository root, not the launch directory.",
     )
     parser.add_argument("--checkpoint", type=Path, default=PROJECT_ROOT / "runs/large_discrete_dynamics/best.pt")
-    parser.add_argument("--evaluator", choices=("gnn", "empirical_sis"), default="gnn")
+    parser.add_argument("--evaluator", choices=("gnn", "empirical_local", "empirical_sis"), default="gnn",
+                        help="empirical_local: Empirical Local Transition Scorer; empirical_sis is a compatibility alias")
     parser.add_argument("--empirical-alpha", type=float, default=20.0,
                         help="Positive pseudo-count for the full Query/A0 frozen transition table")
+    parser.add_argument("--empirical-fit-chunk-size", type=int, default=4096,
+                        help="Positive Query transition-row chunk size for empirical table fitting only")
     parser.add_argument("--kernel-checkpoint", type=Path, default=PROJECT_ROOT / "runs/small_structural_obs1000/best.pt")
     parser.add_argument("--cache-root", type=Path, default=PROJECT_ROOT / "runs/large_alternating_refinement/initialization_cache")
     parser.add_argument("--data-root", type=Path, default=PROJECT_ROOT / "data_generation/data/large_discrete")
@@ -186,7 +269,8 @@ def parse_args(argv=None):
                         choices=("threshold", "voter", "sis", "ising", "all"))
     parser.add_argument("--sample-limit", type=int, default=None)
     parser.add_argument("--sample-index", type=int, default=None)
-    parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--device", default="cuda:0",
+                        help="Evaluation device; CUDA failures are errors. CPU requires explicit --device cpu")
     parser.add_argument("--threads", type=int, default=4,
                         help="PyTorch intra-op threads; agent concurrency is controlled by --num-agents")
     parser.add_argument("--output", type=Path, default=None)
@@ -202,12 +286,14 @@ def parse_args(argv=None):
                         default=defaults.incremental_nll_enabled,
                         help="Empirical evaluator: exact endpoint NLL updates; --no-incremental-nll-enabled forces full local scoring")
     for name in ("window_size", "num_agents", "top_k_plans", "mcts_simulations",
-                 "max_edit_depth", "patience", "max_evaluations",
+                 "max_edit_depth", "patience", "remove_batch_size",
                  "replacement_candidates", "seed"):
         parser.add_argument("--" + name.replace("_", "-"), type=int, default=getattr(defaults, name))
     for name in ("exploration", "widening"):
         parser.add_argument("--" + name.replace("_", "-"), type=float, default=getattr(defaults, name))
     args = parser.parse_args(argv)
+    if args.evaluator == "empirical_sis":
+        args.evaluator = "empirical_local"
     if len(set(args.enabled_operations)) != len(args.enabled_operations):
         parser.error("--enabled-operations must not contain duplicates")
     args.enabled_operations = tuple(args.enabled_operations)
@@ -215,10 +301,10 @@ def parse_args(argv=None):
         parser.error("threads and sample-limit must be positive")
     if not math.isfinite(args.lambda_sparse) or args.lambda_sparse < 0:
         parser.error("--lambda-sparse must be finite and nonnegative; use 0.0 for the ablation")
-    if args.evaluator == "empirical_sis" and args.dynamics != "sis":
-        parser.error("--evaluator empirical_sis requires --dynamics sis")
     if not math.isfinite(args.empirical_alpha) or args.empirical_alpha <= 0:
         parser.error("--empirical-alpha must be finite and positive")
+    if args.empirical_fit_chunk_size < 1:
+        parser.error("--empirical-fit-chunk-size must be a positive integer")
     # Apply the same rule to both CLI values and defaults. Absolute paths are
     # retained; relative paths never depend on an IDE/terminal working directory.
     for name in ("checkpoint", "kernel_checkpoint", "cache_root", "data_root",
@@ -237,10 +323,23 @@ def main(argv=None):
     config = SearchConfig(**{name: getattr(args, name) for name in SearchConfig.__dataclass_fields__})
     print(f"[EVAL] Repository root: {PROJECT_ROOT}", flush=True)
     print(f"[EVAL] Evaluator: {args.evaluator}", flush=True)
+    device = torch.device(args.device)
+    if device.type == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError(f"Requested device {device} is unavailable; CPU fallback is disabled")
+        index = torch.cuda.current_device() if device.index is None else device.index
+        if index >= torch.cuda.device_count():
+            raise RuntimeError(f"Requested CUDA index {index} does not exist")
+        device = torch.device("cuda", index)
+        torch.cuda.set_device(device)
+    elif device.type != "cpu":
+        raise ValueError("--device must specify CPU or CUDA")
+    print(f"[EVAL] Device: {device}", flush=True)
     if args.evaluator == "gnn":
         print(f"[EVAL] Dynamics checkpoint: {args.checkpoint}", flush=True)
     else:
-        print(f"[EVAL] Query-fitted transition: CPU, fit once at A0, frozen during search, alpha={args.empirical_alpha}", flush=True)
+        backend = "GPU" if device.type == "cuda" else "CPU (explicitly selected)"
+        print(f"[EVAL] Empirical Local Transition Scorer: {backend}, fit once at A0, frozen during search, alpha={args.empirical_alpha}", flush=True)
     print(f"[EVAL] Kernel checkpoint: {args.kernel_checkpoint}", flush=True)
     print(f"[EVAL] Initialization cache: {args.cache_root}", flush=True)
     print(f"[EVAL] Data root: {args.data_root}", flush=True)
@@ -249,7 +348,6 @@ def main(argv=None):
     torch.manual_seed(config.seed)
     torch.set_num_threads(args.threads)
     torch.use_deterministic_algorithms(True)
-    device = torch.device(args.device) if args.evaluator == "gnn" else torch.device("cpu")
     model = None
     if args.evaluator == "gnn":
         checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
@@ -282,19 +380,16 @@ def main(argv=None):
         "search": asdict(config),
         "arguments": {name: str(value) if isinstance(value, Path) else value for name, value in vars(args).items()},
         "threshold": threshold, "threshold_source": threshold_source,
-        "evaluator": "query_fitted_transition" if args.evaluator == "empirical_sis" else args.evaluator,
-        "empirical_alpha": args.empirical_alpha if args.evaluator == "empirical_sis" else None,
-        "empirical_data_pool": "full_query" if args.evaluator == "empirical_sis" else None,
+        "evaluator": args.evaluator,
+        "evaluator_device": str(device),
+        "empirical_alpha": args.empirical_alpha if args.evaluator == "empirical_local" else None,
+        "empirical_fit_chunk_size": args.empirical_fit_chunk_size if args.evaluator == "empirical_local" else None,
+        "empirical_data_pool": "full_query" if args.evaluator == "empirical_local" else None,
         "dynamics_checkpoint_used": str(args.checkpoint) if args.evaluator == "gnn" else None,
-        "budget_semantics": (
-            "All Stage-2 graph loss computations, including search contexts, uncached agent "
-            "candidates, global selection and post-acceptance full evaluations. "
-            "Each round first reserves K*n*(n+1)/2+n global calls and enough local scores "
-            "for a first complete rollout per nonempty agent. K is reduced before agent count. "
-            "Unused reservations are released. One evaluation is reserved for final search "
-            "reporting. "
-            + ("Full Query/A0 fits one frozen transition table; all evaluations use full Query." if args.evaluator == "empirical_sis"
-               else "Independent reporting is separate.")
+        "evaluation_count_semantics": (
+            "Counts only, without a Stage-2 evaluation limit. Each round searches every window, "
+            "then immediately commits improving REMOVE batches and greedy complete plans. "
+            "Stop after patience complete rounds with no accepted modification."
         ),
     })
     indices = selected_indices(dataset)
@@ -311,21 +406,30 @@ def main(argv=None):
                 args.cache_root, dataset, index, args.kernel_checkpoint,
             ).items()
         }
-        query = dataset.load_query_x(index).to(device)
         # Truth is read early ONLY for per-round observation, never search input.
         truth = dataset.load_adjacency(index)
 
         def progress(row):
             loss_label = "BCE" if row["evaluator_loss_name"] == "bce" else row["evaluator_loss_name"]
-            loss_key = "nll" if args.evaluator == "empirical_sis" else "selection_dynamics_loss"
-            loss_display = "NLL" if args.evaluator == "empirical_sis" else "selection_BCE"
+            loss_key = "nll" if args.evaluator == "empirical_local" else "selection_dynamics_loss"
+            loss_display = "NLL" if args.evaluator == "empirical_local" else "selection_BCE"
             accepted_operations = {
                 operation: sum(edit["operation"] == operation
                                for sequence in row["accepted_edit_sequences"] for edit in sequence)
                 for operation in ("ADD", "REMOVE", "REPLACE")
             }
-            edge_display = f"edges={row['edge_count']} " if args.evaluator == "empirical_sis" else ""
-            round_progress.set_description(f"sample={index} round={row['round']} eval budget", refresh=False)
+            edge_display = f"edges={row['edge_count']} " if args.evaluator == "empirical_local" else ""
+            device_display = (
+                f"device={row['scorer_device']} gpu_evaluations={row['gpu_evaluation_count']} "
+                f"cpu_evaluations={row['cpu_evaluation_count']} "
+                f"cuda_allocated={row['cuda_memory_allocated']} "
+                f"cuda_reserved={row['cuda_memory_reserved']} "
+                f"cuda_peak={row['peak_cuda_memory_allocated']} "
+                f"feature_support_coverage={row['feature_support_coverage']:.6f} "
+                f"zero_support_lookups={row['zero_support_feature_lookups']} "
+                if args.evaluator == "empirical_local" else ""
+            )
+            round_progress.set_description(f"sample={index} completed round={row['round']}", refresh=False)
             round_progress.set_postfix({
                 "P": f"{row['reporting_precision']:.4f}",
                 "R": f"{row['reporting_recall']:.4f}",
@@ -333,15 +437,18 @@ def main(argv=None):
                 loss_label: f"{row[loss_key]:.6f}",
                 "stale": f"{row['final_stale']}/{row['patience']}",
             }, refresh=False)
-            round_progress.update(row["evaluations"] - round_progress.n)
+            round_progress.update(row["completed_rounds"] - round_progress.n)
             tqdm.write(
                 f"sample={index} round={row['round']} "
                 f"Precision={row['reporting_precision']:.6f} "
                 f"Recall={row['reporting_recall']:.6f} F1={row['reporting_f1']:.6f} "
                 f"{loss_display}={row[loss_key]:.6f} "
                 f"{edge_display}"
+                f"{device_display}"
                 f"objective={row['global_objective']:.6f} "
                 f"accepted_plans={row['accepted_plan_count']} "
+                f"accepted_remove_batches={row['accepted_remove_batch_count']} "
+                f"accepted_edits={row['accepted_edit_count']} "
                 f"accepted_ADD={accepted_operations['ADD']} "
                 f"accepted_REMOVE={accepted_operations['REMOVE']} "
                 f"accepted_REPLACE={accepted_operations['REPLACE']} "
@@ -349,24 +456,26 @@ def main(argv=None):
                 f"window_coverage={row['window_coverage']:.3f} "
                 f"candidate_pairs={row['evaluated_candidate_pairs']}/{row['total_possible_pairs']} "
                 f"candidate_pair_coverage={row['candidate_pair_coverage']:.3f} "
-                f"agents={row['effective_num_agents']} K={row['effective_top_k']} "
-                f"local={row['local_search_budget_used']}/{row['local_search_budget_reserved']} "
-                f"global={row['global_selection_budget_used']}/{row['global_selection_budget_reserved']} "
-                f"unused_reserved={row['unused_reserved_budget']} "
+                f"workers={row['num_workers']} K={row['effective_top_k']} "
                 f"stale={row['final_stale']}/{row['patience']} "
-                f"evaluations={row['evaluations']}/{row['total_evaluation_budget']}",
+                f"evaluations={row['evaluations']} "
+                f"round_evaluations={row['evaluations_per_round']} "
+                f"round_seconds={row['elapsed_seconds']:.3f}",
             )
 
-        # Round count is unbounded; show actual Stage-2 evaluation budget usage.
-        with tqdm(total=config.max_evaluations, desc=f"sample={index} eval budget",
-                  unit="eval", dynamic_ncols=True) as round_progress:
+        # Round count is unbounded; advance only after a complete full-window round.
+        with tqdm(total=None, desc=f"sample={index} completed rounds",
+                  unit="round", dynamic_ncols=True) as round_progress:
             result = evaluate_sample(
-                model, values, query, config, threshold, progress,
+                model, values, lambda sample_index=index: dataset.load_query_x(sample_index),
+                config, threshold, progress,
                 reporting_adjacency=truth,
                 evaluator=args.evaluator, empirical_alpha=args.empirical_alpha,
+                empirical_fit_chunk_size=args.empirical_fit_chunk_size,
+                round_output=output / "rounds" / f"sample_{index:04d}",
             )
-            round_progress.update(result["summary"]["total_evaluations"] - round_progress.n)
-            round_progress.set_description(f"sample={index} eval budget ({result['summary']['stop_reason']})")
+            round_progress.update(result["summary"]["completed_rounds"] - round_progress.n)
+            round_progress.set_description(f"sample={index} completed rounds ({result['summary']['stop_reason']})")
         metadata = dataset.sample_metadata(index)
         initial_metrics = structural_metrics(truth, result["initial_adjacency"])
         refined_metrics = structural_metrics(truth, result["refined_adjacency"])
@@ -377,20 +486,28 @@ def main(argv=None):
             "num_nodes": int(values["initial_logits"].shape[0]),
             "source_num_nodes": metadata["source_num_nodes"], "dynamics": metadata["dynamics"],
         })
-        if args.evaluator == "empirical_sis":
+        if args.evaluator == "empirical_local":
             result["summary"].update({
                 **{f"initial_{name}": value for name, value in initial_metrics.items()},
                 **{f"refined_{name}": value for name, value in refined_metrics.items()},
                 "initial_edge_count": int(result["initial_adjacency"].sum()) // 2,
                 "refined_edge_count": int(result["refined_adjacency"].sum()) // 2,
             })
-        save_result(output / f"sample_{index:04d}", result)
-        summaries.append(result["summary"])
+        sample_output = output / f"sample_{index:04d}"
+        save_result(sample_output, result)
+        combined_summary = dict(result["summary"])
+        if "transition_table_artifact" in combined_summary:
+            # Sample JSON uses a sibling filename; root JSON uses a path
+            # relative to the run directory. Both reference the same PT file.
+            combined_summary["transition_table_artifact"] = (
+                sample_output.relative_to(output) / combined_summary["transition_table_artifact"]
+            ).as_posix()
+        summaries.append(combined_summary)
         summary = result["summary"]
         loss_name = summary["evaluator_loss_name"]
-        if args.evaluator == "empirical_sis":
+        if args.evaluator == "empirical_local":
             print(
-                f"sample={index} evaluator=query_fitted_transition empirical_data_pool=full_query "
+                f"sample={index} evaluator=empirical_local empirical_data_pool=full_query "
                 f"empirical_rollout_count={summary['empirical_rollout_count']} "
                 f"alpha={summary['empirical_alpha']} "
                 f"initial_nll={summary['initial_nll']:.6f} "
@@ -416,16 +533,13 @@ def main(argv=None):
             flush=True,
         )
         print(
-            f"sample={index} total_evaluation_budget={summary['total_evaluation_budget']} "
-            f"reservation_accounting=cumulative_round_reservations "
-            f"local_search_budget_reserved={summary['local_search_budget_reserved']} "
-            f"global_selection_budget_reserved={summary['global_selection_budget_reserved']} "
-            f"local_search_budget_used={summary['local_search_budget_used']} "
-            f"global_selection_budget_used={summary['global_selection_budget_used']} "
-            f"unused_reserved_budget={summary['unused_reserved_budget']} "
-            f"unspent_evaluation_budget={summary['unspent_evaluation_budget']} "
-            f"effective_num_agents={summary['effective_num_agents']} "
-            f"effective_top_k={summary['effective_top_k']} budget_exhausted={summary['budget_exhausted']}",
+            f"sample={index} total_evaluations={summary['total_evaluations']} "
+            f"incremental_nll_evaluations={summary['incremental_nll_evaluations']} "
+            f"full_nll_evaluations={summary['full_nll_evaluations']} "
+            f"workers={summary['effective_num_agents']} "
+            f"remove_batches_accepted={summary['remove_batches_accepted']} "
+            f"remove_edges_accepted={summary['remove_edges_accepted']} "
+            f"search_seconds={summary['total_search_seconds']:.3f}",
             flush=True,
         )
         print(
