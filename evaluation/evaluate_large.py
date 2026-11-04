@@ -1,4 +1,4 @@
-﻿"""Discrete large-graph evaluation: Parallel MCTS + Global Beam Search."""
+"""Discrete large-graph evaluation: parallel MCTS and greedy global updates."""
 from pathlib import Path
 import sys
 
