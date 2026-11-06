@@ -632,14 +632,16 @@ def _select_global_threshold(
 ) -> float:
     results = []
     for threshold in THRESHOLD_CANDIDATES:
-        f1_values = []
-        jaccard_values = []
-        for labels, scores in graph_scores:
-            predictions = scores >= threshold
-            f1_values.append(float(f1_score(labels, predictions, zero_division=0)))
-            jaccard_values.append(float(jaccard_score(labels, predictions, zero_division=0)))
+        metrics = [
+            _threshold_metrics(labels, scores, threshold)
+            for labels, scores in graph_scores
+        ]
         results.append(
-            (threshold, float(np.mean(f1_values)), float(np.mean(jaccard_values)))
+            (
+                threshold,
+                float(np.mean([value["f1"] for value in metrics])),
+                float(np.mean([value["jaccard"] for value in metrics])),
+            )
         )
     return float(max(results, key=lambda value: (value[1], value[2], -value[0]))[0])
 
@@ -1179,11 +1181,6 @@ def main() -> None:
         experiment_name=experiment_name, tags=[family, "large-refinement", "dynamics-pretrain"],
         config=configuration, logdir=str(run_dir / "swanlog"), mode=args.swanlab_mode,
     )
-    # Keep SDK steps monotonic while plotting each stage on its own axis.
-    for metric in ("pretrain/train/*", "pretrain/val/*", "pretrain/best/*", "pretrain/time/*", "pretrain/lr"):
-        swanlab.define_metric(metric, x_axis="pretrain/step")
-    for metric in ("train/*", "val/*", "time/*", "runtime/*", "best/*"):
-        swanlab.define_metric(metric, x_axis="epoch")
     configuration["swanlab"]["run_id"] = getattr(run, "id", None)
     _write_json(run_dir / "config.json", configuration)
     print(f"Experiment: {experiment_name} | output directory: {run_dir}", flush=True)
@@ -1354,7 +1351,6 @@ def main() -> None:
                     "validation": validation, "swanlab": configuration["swanlab"],
                 })
             log_values = {
-                "epoch": epoch,
                 "alternating/cycle": epoch,
                 "train/refiner_dynamics_loss": refiner_metrics["dynamics_loss"],
                 "train/prior_loss": refiner_metrics["prior_loss"],
@@ -1407,7 +1403,6 @@ def main() -> None:
             )
         if best_validation is not None:
             swanlab.log({
-                "epoch": args.cycles,
                 **{
                     key: value for key, value in _metric_log_values("best/val", best_validation).items()
                     if value is not None and np.isfinite(value)

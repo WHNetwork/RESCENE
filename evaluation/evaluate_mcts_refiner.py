@@ -11,6 +11,11 @@ from pathlib import Path
 import random
 import sys
 
+# Default to one BLAS thread per worker; explicit server settings take priority.
+# These must be set BEFORE importing NumPy/BLAS.
+for thread_variable in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(thread_variable, "1")
+
 import numpy as np
 
 # Required by deterministic CUDA matrix multiplication; set before CUDA work.
@@ -76,9 +81,10 @@ def save_result(output, result):
         artifact = output / "empirical_local_transition_table.pt"
         try:
             # One post-search export in the main thread. Only the persistent
-            # table tensors are copied; no Query or candidate state is saved.
+            # NumPy table arrays become independent CPU tensors for PT export;
+            # no Query or candidate state is saved and no CUDA work is performed.
             payload = {
-                name: getattr(table, name).detach().cpu()
+                name: torch.from_numpy(getattr(table, name).copy())
                 for name in ("feature_keys", "probabilities", "counts", "support_counts",
                              "p_base", "log_one", "log_zero", "log_base_one", "log_base_zero")
             }
@@ -88,7 +94,8 @@ def save_result(output, result):
                 "transition_count": table.transition_count,
                 "num_nodes": table.num_nodes,
                 "statistics_backend": table.statistics_backend,
-                "feature_index": "s*Q + d*(d+1)//2 + k; Q=N*(N+1)//2",
+                "feature_index": "s*N + k",
+                "local_features": ["current_state", "neighbor_state_one_count"],
             })
             torch.save(payload, artifact)
         except Exception as error:
@@ -107,6 +114,13 @@ def evaluate_sample(model, values, query_loader, config, threshold, progress=Non
     if evaluator == "empirical_sis":
         evaluator = "empirical_local"
     initial = initial_adjacency(values["initial_logits"], threshold)
+    if evaluator == "empirical_local":
+        # One explicit Stage-1 -> Stage-2 boundary. All graph/routing work and
+        # candidate adjacency tensors stay on CPU throughout empirical search.
+        initial = initial.detach().cpu()
+        routing_scores = values["lagged_correlation"].detach().cpu()
+    else:
+        routing_scores = values["lagged_correlation"]
     if reporting_adjacency is not None:
         # Report Stage-1 reconstruction before fitting or searching Stage-2.
         initial_metrics = structural_metrics(reporting_adjacency.detach().cpu(), initial.detach().cpu())
@@ -115,14 +129,13 @@ def evaluate_sample(model, values, query_loader, config, threshold, progress=Non
             f"Recall={initial_metrics['recall']:.6f} F1={initial_metrics['f1']:.6f}",
             flush=True,
         )
-    query = query_loader().to(initial.device)
+    query = query_loader()
     scorer_factory = None
     loss_name = "bce"
     if evaluator == "empirical_local":
+        query = query.detach().cpu()
         rollout_count = len(query)
-        if query.device.type == "cuda":
-            torch.cuda.reset_peak_memory_stats(query.device)
-        query_transitions = LocalTransitions.from_rollouts(query, device=query.device)
+        query_transitions = LocalTransitions.from_rollouts(query, device="cpu")
         # The loader/main retain no Tensor reference. Converted float64/bool
         # observations own their storage, so raw float32 rollouts can be freed.
         del query
@@ -132,19 +145,17 @@ def evaluate_sample(model, values, query_loader, config, threshold, progress=Non
             query_transitions, initial, alpha=empirical_alpha,
             chunk_size=empirical_fit_chunk_size,
         )
-        if query_transitions.current.device.type == "cuda":
-            # Once-only initialization barrier before read-only GPU tensors are
-            # published to threads using the explicit device default stream.
-            torch.cuda.synchronize(query_transitions.current.device)
         print(
-            f"[EVAL] Empirical Local Transition Scorer: Query device: {query_transitions.current.device}; "
-            f"transition table device: {transition_table.probabilities.device}; "
+            "[EVAL] Empirical Local Transition Scorer; Evaluator backend: NumPy CPU; "
+            "Query storage: NumPy; Transition table storage: NumPy; "
+            "Probability model: P(x,k); Fit source: Full Query; Fit structure: Initial A0; "
+            "Frozen during search: True; "
             f"table bytes: {transition_table.storage_bytes}; "
             f"statistics: {transition_table.statistics_backend}", flush=True,
         )
 
         def scorer_factory(_trajectories):
-            # Every local/global scorer shares the SAME immutable full Query.
+            # Every local/global scorer shares the SAME read-only NumPy Query.
             # Mutable statistics, scalar caches and counters remain instance-local.
             return EmpiricalLocalTransitionScorer(
                 query_transitions, transition_table,
@@ -155,6 +166,7 @@ def evaluate_sample(model, values, query_loader, config, threshold, progress=Non
         # the original rollouts in empirical mode.
         local_query = global_query = None
     else:
+        query = query.to(initial.device)
         pools, ids = split_query_rollouts(query, config.seed)
         local_query, global_query = pools["search"], pools["selection"]
     # This independent CPU copy is for display only. Ground truth is captured
@@ -165,6 +177,8 @@ def evaluate_sample(model, values, query_loader, config, threshold, progress=Non
         if evaluator == "empirical_local":
             row["evaluator"] = "empirical_local"
             row["evaluator_name"] = "Empirical Local Transition Scorer"
+            row["local_features"] = ["current_state", "neighbor_state_one_count"]
+            row["feature_index"] = "s*N + k"
         if reporting_graph is not None:
             for sequence in row["accepted_edit_sequences"]:
                 for edit in sequence:
@@ -185,7 +199,7 @@ def evaluate_sample(model, values, query_loader, config, threshold, progress=Non
             progress(row)
 
     result = refine_graph(
-        model, initial, values["lagged_correlation"], local_query,
+        model, initial, routing_scores, local_query,
         global_query, config, report_round,
         scorer_factory=scorer_factory,
         # Retain the existing generic MCTS NLL reporting route. No dynamics
@@ -195,13 +209,20 @@ def evaluate_sample(model, values, query_loader, config, threshold, progress=Non
     result["summary"]["initial_threshold"] = threshold
     if evaluator == "empirical_local":
         # Kept outside the JSON summary. save_result exports this table once,
-        # after all scoring is complete, without changing the device tensors.
+        # after all scoring is complete, without changing the NumPy arrays.
         result["empirical_local_transition_table"] = transition_table
         result["summary"].update({
             "evaluator": "empirical_local",
             "evaluator_name": "Empirical Local Transition Scorer",
-            "probability_model": "frozen_local_transition_table",
-            "local_features": ["current_state", "neighbor_state_one_count", "degree"],
+            "evaluator_backend": "NumPy CPU",
+            "query_storage": "NumPy",
+            "transition_table_storage": "NumPy",
+            "probability_model": "P(x,k)",
+            "fit_source": "Full Query",
+            "fit_structure": "Initial A0",
+            "frozen_during_search": True,
+            "local_features": ["current_state", "neighbor_state_one_count"],
+            "feature_index": "s*N + k",
             "probability_fit_graph": "stage1_initial_graph",
             "probability_fit_rollouts": rollout_count,
             "probability_fit_transition_count": transition_table.transition_count,
@@ -211,10 +232,10 @@ def evaluate_sample(model, values, query_loader, config, threshold, progress=Non
             "num_nodes": transition_table.num_nodes,
             "transition_count": transition_table.transition_count,
             "statistics_backend": transition_table.statistics_backend,
-            "feature_table_size": transition_table.feature_keys.numel(),
+            "feature_table_size": transition_table.feature_keys.size,
             "feature_table_storage_bytes": transition_table.storage_bytes,
             "transition_table_storage_bytes": transition_table.storage_bytes,
-            "supported_feature_combinations": transition_table.feature_keys.numel(),
+            "supported_feature_combinations": transition_table.feature_keys.size,
             "feature_support_semantics": (
                 "Counts actual table lookups in computed node losses, including repeated features, "
                 "initial/context scoring and zero-support fallbacks. Cache hits and reused unchanged "
@@ -334,12 +355,18 @@ def main(argv=None):
         torch.cuda.set_device(device)
     elif device.type != "cpu":
         raise ValueError("--device must specify CPU or CUDA")
-    print(f"[EVAL] Device: {device}", flush=True)
+    if args.evaluator == "empirical_local":
+        print(f"[EVAL] Stage-1/cache device: {device}; Stage-2 evaluator: NumPy CPU", flush=True)
+    else:
+        print(f"[EVAL] Device: {device}", flush=True)
     if args.evaluator == "gnn":
         print(f"[EVAL] Dynamics checkpoint: {args.checkpoint}", flush=True)
     else:
-        backend = "GPU" if device.type == "cuda" else "CPU (explicitly selected)"
-        print(f"[EVAL] Empirical Local Transition Scorer: {backend}, fit once at A0, frozen during search, alpha={args.empirical_alpha}", flush=True)
+        print(f"[EVAL] Empirical Local Transition Scorer: NumPy CPU, fit once at A0, frozen during search, alpha={args.empirical_alpha}", flush=True)
+        print("[EVAL] BLAS thread environment: " + ", ".join(
+            f"{name}={os.environ[name]}" for name in
+            ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS")
+        ), flush=True)
     print(f"[EVAL] Kernel checkpoint: {args.kernel_checkpoint}", flush=True)
     print(f"[EVAL] Initialization cache: {args.cache_root}", flush=True)
     print(f"[EVAL] Data root: {args.data_root}", flush=True)
@@ -381,7 +408,12 @@ def main(argv=None):
         "arguments": {name: str(value) if isinstance(value, Path) else value for name, value in vars(args).items()},
         "threshold": threshold, "threshold_source": threshold_source,
         "evaluator": args.evaluator,
-        "evaluator_device": str(device),
+        "local_features": (["current_state", "neighbor_state_one_count"]
+                           if args.evaluator == "empirical_local" else None),
+        "feature_index": "s*N + k" if args.evaluator == "empirical_local" else None,
+        "stage1_device": str(device),
+        "evaluator_device": "cpu" if args.evaluator == "empirical_local" else str(device),
+        "evaluator_backend": "NumPy CPU" if args.evaluator == "empirical_local" else "PyTorch",
         "empirical_alpha": args.empirical_alpha if args.evaluator == "empirical_local" else None,
         "empirical_fit_chunk_size": args.empirical_fit_chunk_size if args.evaluator == "empirical_local" else None,
         "empirical_data_pool": "full_query" if args.evaluator == "empirical_local" else None,
@@ -420,11 +452,8 @@ def main(argv=None):
             }
             edge_display = f"edges={row['edge_count']} " if args.evaluator == "empirical_local" else ""
             device_display = (
-                f"device={row['scorer_device']} gpu_evaluations={row['gpu_evaluation_count']} "
+                f"backend={row['evaluator_backend']} device={row['scorer_device']} "
                 f"cpu_evaluations={row['cpu_evaluation_count']} "
-                f"cuda_allocated={row['cuda_memory_allocated']} "
-                f"cuda_reserved={row['cuda_memory_reserved']} "
-                f"cuda_peak={row['peak_cuda_memory_allocated']} "
                 f"feature_support_coverage={row['feature_support_coverage']:.6f} "
                 f"zero_support_lookups={row['zero_support_feature_lookups']} "
                 if args.evaluator == "empirical_local" else ""

@@ -812,7 +812,6 @@ def refine_graph(model, initial, routing_scores, search_query, selection_query,
         if evaluator != "query_fitted_transition":
             return {}
         device = search.device
-        gpu = device.type == "cuda"
         # Read diagnostics only after workers join; these fields never enter
         # objectives, UCT, candidate ranking, acceptance or patience.
         supports = [scorer.support_statistics() for scorer in scorers]
@@ -821,14 +820,18 @@ def refine_graph(model, initial, routing_scores, search_query, selection_query,
         active_supports = [row for row in supports if row["total_feature_lookups"]]
         return {
             "evaluator_device": str(device),
-            "query_device": str(search.query.current.device),
-            "transition_table_device": str(search.transition_table.probabilities.device),
+            "evaluator_backend": "NumPy CPU",
+            "query_device": "cpu",
+            "query_storage": "NumPy",
+            "transition_table_device": "cpu",
+            "transition_table_storage": "NumPy",
             "scorer_device": str(device),
-            "cuda_memory_allocated": torch.cuda.memory_allocated(device) if gpu else 0,
-            "cuda_memory_reserved": torch.cuda.memory_reserved(device) if gpu else 0,
-            "peak_cuda_memory_allocated": torch.cuda.max_memory_allocated(device) if gpu else 0,
-            # Each scorer counts the loss tensor's actual device at evaluation,
-            # excluding cache hits. Read counters only after workers have joined.
+            "probability_model": "P(x,k)",
+            "fit_source": "Full Query",
+            "fit_structure": "Initial A0",
+            "frozen_during_search": True,
+            # Count actual NumPy NLL evaluations, excluding cache hits. The GPU
+            # count stays zero even when Stage-1 uses CUDA. Read only after join.
             "gpu_evaluation_count": sum(scorer.gpu_evaluation_count for scorer in scorers),
             "cpu_evaluation_count": sum(scorer.cpu_evaluation_count for scorer in scorers),
             "total_feature_lookups": lookup_count,
