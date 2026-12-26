@@ -762,7 +762,7 @@ def refine_graph(model, initial, routing_scores, search_query, selection_query,
         raise ValueError("routing must return at least one window")
     owned_by_window = assign_edge_ownership(windows, len(current))
     worker_count = min(config.num_agents, window_count)
-    loss_name = "nll" if evaluator == "query_fitted_transition" else "bce"
+    loss_name = "nll" if evaluator in ("query_fitted_transition", "nodewise_local") else "bce"
     if scorer_factory is None:
         model.eval().requires_grad_(False)
         search = IncrementalDynamicsScorer(model, search_query)
@@ -809,6 +809,18 @@ def refine_graph(model, initial, routing_scores, search_query, selection_query,
         }
 
     def device_statistics():
+        if evaluator == "nodewise_local":
+            return {
+                "evaluator_device": str(search.device),
+                "evaluator_backend": "NumPy CPU",
+                "query_device": "cpu",
+                "query_storage": "NumPy",
+                "probability_model": "Node-wise Dynamic P_i(1 | s, k)",
+                "smoothing": "Laplace (+1/+2)",
+                "frozen_during_search": False,
+                "gpu_evaluation_count": sum(scorer.gpu_evaluation_count for scorer in scorers),
+                "cpu_evaluation_count": sum(scorer.cpu_evaluation_count for scorer in scorers),
+            }
         if evaluator != "query_fitted_transition":
             return {}
         device = search.device
@@ -869,7 +881,10 @@ def refine_graph(model, initial, routing_scores, search_query, selection_query,
             round_number = completed_rounds + 1
             round_started = time.perf_counter()
             evaluations_before = evaluation_count()
-            if completed_rounds:
+            round_selection_loss_before = current_loss
+            requests_before = sum(scorer.requests for scorer in scorers)
+            hits_before = sum(scorer.hits for scorer in scorers)
+            if completed_rounds and evaluator != "nodewise_local":
                 prepared = search.prepare(current)
             # All shards see exactly this snapshot. No graph changes until join.
             snapshot = replace(prepared, adjacency=current, cache_identity=object())
@@ -913,6 +928,10 @@ def refine_graph(model, initial, routing_scores, search_query, selection_query,
                 round_number, cpu_snapshot(current), evaluator=evaluator,
             )
             accepted = batch_accepted + plan_accepted
+            if evaluator == "nodewise_local":
+                if accepted:
+                    prepared = search.prepare(current)
+                round_search_loss = prepared.loss
             edit_history.extend(accepted)
             global_history.extend(batch_records + selections)
             remove_history.extend(batch_records)
@@ -989,9 +1008,28 @@ def refine_graph(model, initial, routing_scores, search_query, selection_query,
                 **nll_counts(),
                 **device_statistics(),
                 **batch_stats,
-                **({"nll": current_loss} if evaluator == "query_fitted_transition" else {
-                    "selection_dynamics_loss": current_loss, "selection_bce": current_loss,
-                }),
+                **({"nll": current_loss} if evaluator == "query_fitted_transition" else (
+                    {
+                        "search_nll": round_search_loss,
+                        "search_nll_before": snapshot.loss,
+                        "search_nll_improvement": snapshot.loss - round_search_loss,
+                        "selection_dynamics_loss": current_loss,
+                        "selection_nll": current_loss,
+                        "selection_nll_before": round_selection_loss_before,
+                        "nll_improvement": round_selection_loss_before - current_loss,
+                        "mean_degree": current_degree_sum / len(current),
+                        "round_complete_candidate_count": sum(
+                            record["complete_candidate_count"] for record in records
+                        ),
+                        "evaluated_candidate_count": evaluation_count() - evaluations_before,
+                        "round_cache_hit_rate": (hits - hits_before) / max(requests - requests_before, 1),
+                        "total_elapsed_seconds": time.perf_counter() - started,
+                    }
+                    if evaluator == "nodewise_local"
+                    else {
+                        "selection_dynamics_loss": current_loss, "selection_bce": current_loss,
+                    }
+                )),
             }
             search_history.append(row)
             if progress is not None:
@@ -1016,10 +1054,21 @@ def refine_graph(model, initial, routing_scores, search_query, selection_query,
         "full_nll_evaluation_count": counts["full_nll_evaluations"],
         "evaluator": evaluator, "evaluator_loss_name": loss_name,
         **({"initial_nll": initial_search_loss, "refined_nll": refined_search_loss}
-           if evaluator == "query_fitted_transition" else {
-               "initial_dynamics_bce": initial_search_loss, "refined_dynamics_bce": refined_search_loss,
-               "initial_selection_bce": initial_selection_loss, "refined_selection_bce": current_loss,
-           }),
+           if evaluator == "query_fitted_transition" else (
+               {
+                   "initial_search_nll": initial_search_loss,
+                   "refined_search_nll": refined_search_loss,
+                   "initial_selection_nll": initial_selection_loss,
+                   "refined_selection_nll": current_loss,
+                   "initial_edge_count": initial_degree_sum // 2,
+                   "refined_edge_count": final_degree_sum // 2,
+               }
+               if evaluator == "nodewise_local"
+               else {
+                   "initial_dynamics_bce": initial_search_loss, "refined_dynamics_bce": refined_search_loss,
+                   "initial_selection_bce": initial_selection_loss, "refined_selection_bce": current_loss,
+               }
+           )),
         "total_windows": window_count, "window_count": window_count,
         "completed_windows": window_count, "window_coverage": 1.0,
         "completed_windows_per_round": [row["completed_windows"] for row in search_history],
