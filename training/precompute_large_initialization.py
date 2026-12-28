@@ -19,6 +19,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from data_loading.initialization_cache import (  # noqa: E402
     KERNEL_MODEL_VERSION,
+    load_initialization_cache,
     save_initialization_cache,
 )
 from data_loading.large_dynamics import LargeDiscreteDynamicsDataset  # noqa: E402
@@ -68,7 +69,13 @@ def main() -> None:
         "--output-root",
         type=Path,
         default=CACHE_OUTPUT_ROOT,
-        help="Parent directory; each run creates initialization_cache_<timestamp> inside it.",
+        help="Parent directory; each run creates initialization_cache_<timestamp> inside it unless --cache-dir is set.",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=None,
+        help="Existing or target initialization_cache directory to supplement in-place (skips already cached samples).",
     )
     parser.add_argument("--device", default=DEVICE)
     parser.add_argument(
@@ -102,16 +109,38 @@ def main() -> None:
     ).to(device)
     initializer.eval()
 
-    run_stamp = started_at.strftime("%Y%m%d-%H%M%S-%f")
-    cache_root = args.output_root.resolve() / f"initialization_cache_{run_stamp}"
-    cache_root.mkdir(parents=True, exist_ok=False)
+    if args.cache_dir is not None:
+        cache_root = args.cache_dir.expanduser().resolve()
+        cache_root.mkdir(parents=True, exist_ok=True)
+    else:
+        run_stamp = started_at.strftime("%Y%m%d-%H%M%S-%f")
+        cache_root = args.output_root.resolve() / f"initialization_cache_{run_stamp}"
+        cache_root.mkdir(parents=True, exist_ok=False)
+
+    target_map = dict(PRECOMPUTE_TARGETS)
     targets = [
-        (split, source_num_nodes)
-        for split, source_num_nodes in PRECOMPUTE_TARGETS
-        if split in args.targets
+        (split, target_map[split])
+        for split in dict.fromkeys(args.targets)
     ]
+
+    config_path = cache_root / "config.json"
+    existing_targets: list[dict[str, object]] = []
+    created_at_str = started_at.isoformat()
+    if config_path.is_file():
+        prev_cfg = json.loads(config_path.read_text(encoding="utf-8"))
+        created_at_str = str(prev_cfg.get("created_at", created_at_str))
+        existing_targets = list(prev_cfg.get("targets", []))
+
+    seen_splits = {str(item.get("split")) for item in existing_targets}
+    merged_targets = list(existing_targets)
+    for split, source_num_nodes in targets:
+        if split not in seen_splits:
+            merged_targets.append({"split": split, "source_num_nodes": source_num_nodes})
+            seen_splits.add(split)
+
     configuration = {
-        "created_at": started_at.isoformat(),
+        "created_at": created_at_str,
+        "updated_at": started_at.isoformat(),
         "kernel_checkpoint": str(kernel_checkpoint),
         "kernel_model_version": checkpoint["model_version"],
         "data_root": str(data_root),
@@ -121,12 +150,9 @@ def main() -> None:
         "initializer_trajectory_pool": "support",
         "kernel_scales": list(initializer.scales),
         "window_batch_sizes": WINDOW_BATCH_SIZES,
-        "targets": [
-            {"split": split, "source_num_nodes": source_num_nodes}
-            for split, source_num_nodes in targets
-        ],
+        "targets": merged_targets,
     }
-    (cache_root / "config.json").write_text(
+    config_path.write_text(
         json.dumps(configuration, indent=2), encoding="utf-8"
     )
     print(f"[INIT] Kernel checkpoint: {kernel_checkpoint}", flush=True)
@@ -142,6 +168,8 @@ def main() -> None:
             query_observation_budget=INITIALIZER_OBSERVATION_BUDGET,
             source_num_nodes_filter=source_num_nodes,
         )
+        generated_count = 0
+        skipped_count = 0
         progress = tqdm(
             range(len(dataset)),
             desc=f"Initialize {split} source-N{source_num_nodes}",
@@ -152,6 +180,23 @@ def main() -> None:
         )
         for sample_index in progress:
             metadata = dataset.sample_metadata(sample_index)
+            try:
+                load_initialization_cache(
+                    cache_root,
+                    dataset,
+                    sample_index,
+                    kernel_checkpoint,
+                )
+                skipped_count += 1
+                progress.set_postfix(
+                    dynamics=metadata["dynamics"],
+                    N=metadata["num_nodes"],
+                    cache="cached",
+                )
+                continue
+            except FileNotFoundError:
+                pass
+
             support_x = dataset.load_support_x(sample_index).to(device)
             initialization = initializer(support_x, WINDOW_BATCH_SIZES)
             save_initialization_cache(
@@ -161,28 +206,53 @@ def main() -> None:
                 kernel_checkpoint,
                 _cache_tensors(initialization),
             )
+            generated_count += 1
             progress.set_postfix(
                 dynamics=metadata["dynamics"],
                 N=metadata["num_nodes"],
                 cache="generated",
             )
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         target_summaries.append({
             "split": split,
             "source_num_nodes": source_num_nodes,
-            "generated_samples": len(dataset),
+            "total_samples": len(dataset),
+            "generated_samples": generated_count,
+            "skipped_cached_samples": skipped_count,
             "elapsed_seconds": perf_counter() - target_started,
         })
 
+    summary_path = cache_root / "summary.json"
+    previous_target_rows: list[dict[str, object]] = []
+    if summary_path.is_file():
+        prev_sum = json.loads(summary_path.read_text(encoding="utf-8"))
+        updated_split_names = {row["split"] for row in target_summaries}
+        previous_target_rows = [
+            row for row in prev_sum.get("targets", [])
+            if row.get("split") not in updated_split_names
+        ]
+
+    all_target_rows = [*previous_target_rows, *target_summaries]
+    newly_generated = sum(row["generated_samples"] for row in target_summaries)
     summary = {
         "completed_at": datetime.now().astimezone().isoformat(),
-        "generated_samples": sum(row["generated_samples"] for row in target_summaries),
+        "newly_generated_samples": newly_generated,
+        "generated_samples": sum(
+            int(row.get("total_samples", row.get("generated_samples", 0)))
+            for row in all_target_rows
+        ),
         "elapsed_seconds": perf_counter() - started,
-        "targets": target_summaries,
+        "targets": all_target_rows,
     }
-    (cache_root / "summary.json").write_text(
+    summary_path.write_text(
         json.dumps(summary, indent=2), encoding="utf-8"
     )
-    print(f"[INIT] Generated {summary['generated_samples']} caches in {cache_root}")
+    print(
+        f"[INIT] Newly generated {newly_generated} caches "
+        f"(total ready across tracked targets: {summary['generated_samples']}) in {cache_root}",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

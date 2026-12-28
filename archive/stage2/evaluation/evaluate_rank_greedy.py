@@ -34,7 +34,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from data_loading.initialization_cache import load_initialization_cache
 from data_loading.large_dynamics import LargeDiscreteDynamicsDataset
+from modeling.bayesian_structural_scorer import initial_adjacency, split_query_rollouts
 from modeling.rank_greedy_refiner import FLIP_GAIN_TOLERANCE, rank_greedy_edge_flip
 from modeling.rank_structural_scorer import FixedRankStructuralScorer
 
@@ -430,36 +432,62 @@ class OfflineRankSearchObserver:
 def evaluate_sample(
     dataset: LargeDiscreteDynamicsDataset,
     sample_index: int,
-    bayesian_dir: Path,
+    bayesian_dir: Path | None,
+    cache_root: Path,
+    kernel_checkpoint: Path,
+    initial_threshold: float | None,
+    seed: int,
     edge_chunk_size: int,
 ) -> dict[str, Any]:
     """Execute Rank-Guided Greedy Edge Flip on one sample and compile offline diagnostics."""
     metadata = dataset.sample_metadata(sample_index)
-    prev_sample_dir = bayesian_dir / f"sample_{sample_index:04d}"
-    if not prev_sample_dir.is_dir():
-        raise FileNotFoundError(f"missing source sample directory: {prev_sample_dir}")
-
-    # Read ONLY summary.json (for trajectory split indices) and initial_adjacency.pt (A0).
-    prev_summary = json.loads((prev_sample_dir / "summary.json").read_text(encoding="utf-8"))
-    if (
-        int(prev_summary["sample_index"]) != sample_index
-        or str(prev_summary["relative_path"]) != str(metadata["relative_path"])
-        or str(prev_summary["dynamics"]) != str(metadata["dynamics"])
-    ):
-        raise ValueError(f"sample metadata mismatch in {prev_sample_dir / 'summary.json'}")
-
-    traj_indices = prev_summary["trajectory_indices"]
-    search_indices = [int(i) for i in traj_indices["search"]]
-    independent_indices = [int(i) for i in traj_indices["independent"]]
-    if len(search_indices) != 20 or len(set(search_indices)) != 20:
-        raise ValueError(f"expected 20 unique search rollout indices in {prev_sample_dir}")
-    if len(independent_indices) != 20 or len(set(independent_indices)) != 20:
-        raise ValueError(f"expected 20 unique independent rollout indices in {prev_sample_dir}")
-    if not set(search_indices).isdisjoint(set(independent_indices)):
-        raise ValueError(f"search and independent rollout indices overlap in {prev_sample_dir}")
-
     full_query = dataset.load_query_x(sample_index).detach().cpu()
     num_nodes = int(full_query.shape[1])
+
+    if bayesian_dir is not None:
+        prev_sample_dir = bayesian_dir / f"sample_{sample_index:04d}"
+        if not prev_sample_dir.is_dir():
+            raise FileNotFoundError(f"missing source sample directory: {prev_sample_dir}")
+
+        # Read ONLY summary.json (for trajectory split indices) and initial_adjacency.pt (A0).
+        prev_summary = json.loads((prev_sample_dir / "summary.json").read_text(encoding="utf-8"))
+        if (
+            int(prev_summary["sample_index"]) != sample_index
+            or str(prev_summary["relative_path"]) != str(metadata["relative_path"])
+            or str(prev_summary["dynamics"]) != str(metadata["dynamics"])
+        ):
+            raise ValueError(f"sample metadata mismatch in {prev_sample_dir / 'summary.json'}")
+
+        traj_indices = prev_summary["trajectory_indices"]
+        search_indices = [int(i) for i in traj_indices["search"]]
+        independent_indices = [int(i) for i in traj_indices["independent"]]
+        a_initial = torch.load(
+            prev_sample_dir / "initial_adjacency.pt",
+            map_location="cpu",
+            weights_only=False,
+        ).detach().cpu()
+    else:
+        if initial_threshold is None:
+            raise ValueError("initial_threshold is required when initializing A0 from cache_root")
+        cache_values = load_initialization_cache(
+            cache_root,
+            dataset,
+            sample_index,
+            kernel_checkpoint,
+        )
+        raw_logits = cache_values["initial_logits"].detach().cpu()
+        a_initial = initial_adjacency(raw_logits, initial_threshold).detach().cpu()
+        _, split_ids = split_query_rollouts(full_query, seed)
+        search_indices = [int(i) for i in split_ids["search"]]
+        independent_indices = [int(i) for i in split_ids["independent"]]
+
+    if len(search_indices) != 20 or len(set(search_indices)) != 20:
+        raise ValueError(f"expected 20 unique search rollout indices on sample {sample_index}")
+    if len(independent_indices) != 20 or len(set(independent_indices)) != 20:
+        raise ValueError(f"expected 20 unique independent rollout indices on sample {sample_index}")
+    if not set(search_indices).isdisjoint(set(independent_indices)):
+        raise ValueError(f"search and independent rollout indices overlap on sample {sample_index}")
+
     search_rollouts = full_query[torch.as_tensor(search_indices, dtype=torch.long)]
     independent_rollouts = full_query[torch.as_tensor(independent_indices, dtype=torch.long)]
     del full_query
@@ -468,11 +496,6 @@ def evaluate_sample(
     search_scorer = FixedRankStructuralScorer(search_rollouts)
     independent_scorer = FixedRankStructuralScorer(independent_rollouts)
 
-    a_initial = torch.load(
-        prev_sample_dir / "initial_adjacency.pt",
-        map_location="cpu",
-        weights_only=False,
-    ).detach().cpu()
     a_true = dataset.load_adjacency(sample_index).detach().cpu()
     if a_initial.shape != (num_nodes, num_nodes) or a_true.shape != (num_nodes, num_nodes):
         raise ValueError(
@@ -918,8 +941,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--bayesian-dir",
         type=Path,
-        default=PROJECT_ROOT / "runs/bayesian_structural_refinement_n100_all144",
-        help="Directory providing Stage-1 initial_adjacency.pt and trajectory_indices in summary.json",
+        default=None,
+        help=(
+            "Optional directory providing pre-saved Stage-1 initial_adjacency.pt and "
+            "trajectory_indices in summary.json (auto-used on test_n100 if present; "
+            "otherwise A0 and seed=42 splits are loaded directly from --cache-root)."
+        ),
+    )
+    parser.add_argument(
+        "--cache-root",
+        type=Path,
+        default=PROJECT_ROOT / "runs/large_alternating_refinement/initialization_cache_20261226-150224-876543",
+        help="Stage-1 initialization cache root used when --bayesian-dir is omitted (e.g. test_n200..test_n1000)",
+    )
+    parser.add_argument(
+        "--kernel-checkpoint",
+        type=Path,
+        default=PROJECT_ROOT / "runs/small_structural_obs1000_20261010-141518-408322/best.pt",
+    )
+    parser.add_argument(
+        "--threshold-checkpoint",
+        type=Path,
+        default=PROJECT_ROOT / "runs/large_discrete_prior_20261014-091144-202633/best.pt",
     )
     parser.add_argument(
         "--output",
@@ -932,11 +975,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--seed must be a nonnegative integer")
     if args.edge_chunk_size < 1:
         parser.error("--edge-chunk-size must be >= 1")
-    for name in ("data_root", "bayesian_dir", "output"):
+    for name in ("data_root", "cache_root", "kernel_checkpoint", "threshold_checkpoint", "output"):
         path = getattr(args, name).expanduser()
         if not path.is_absolute():
             path = PROJECT_ROOT / path
         setattr(args, name, path.resolve())
+    if args.bayesian_dir is not None:
+        b_path = args.bayesian_dir.expanduser()
+        if not b_path.is_absolute():
+            b_path = PROJECT_ROOT / b_path
+        args.bayesian_dir = b_path.resolve()
+    elif args.split == "test_n100":
+        default_n100_bayesian = (
+            PROJECT_ROOT / "runs/bayesian_structural_refinement_n100_all144"
+        ).resolve()
+        if default_n100_bayesian.is_dir():
+            args.bayesian_dir = default_n100_bayesian
     return args
 
 
@@ -944,8 +998,25 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     started = time.perf_counter()
 
-    if not args.bayesian_dir.is_dir():
-        raise FileNotFoundError(f"Source directory for A0 and trajectory splits not found: {args.bayesian_dir}")
+    initial_threshold: float | None = None
+    if args.bayesian_dir is not None:
+        if not args.bayesian_dir.is_dir():
+            raise FileNotFoundError(
+                f"Source directory for A0 and trajectory splits not found: {args.bayesian_dir}"
+            )
+    else:
+        if not args.cache_root.is_dir():
+            raise FileNotFoundError(
+                f"Stage-1 initialization cache directory not found: {args.cache_root}"
+            )
+        threshold_payload = torch.load(
+            args.threshold_checkpoint,
+            map_location="cpu",
+            weights_only=False,
+        )
+        initial_threshold = float(
+            threshold_payload["configuration"]["validation_initial_threshold"]
+        )
 
     dataset = LargeDiscreteDynamicsDataset(args.split, args.data_root)
     indices = [
@@ -958,6 +1029,17 @@ def main(argv: list[str] | None = None) -> None:
 
     output_dir = args.output
     output_dir.mkdir(parents=True, exist_ok=False)
+
+    init_source_desc = (
+        f"{args.bayesian_dir}/sample_XXXX/initial_adjacency.pt"
+        if args.bayesian_dir is not None
+        else f"{args.cache_root} (threshold={initial_threshold} from {args.threshold_checkpoint})"
+    )
+    split_source_desc = (
+        f"{args.bayesian_dir}/sample_XXXX/summary.json[trajectory_indices]"
+        if args.bayesian_dir is not None
+        else f"split_query_rollouts(seed={args.seed}) 40/20/20/20"
+    )
 
     configuration = {
         "script": "evaluation/evaluate_rank_greedy.py",
@@ -980,12 +1062,13 @@ def main(argv: list[str] | None = None) -> None:
             "uses_independent_set_for_stopping_or_rollback": False,
         },
         "data_split": {
-            "source": "bayesian_dir/sample_XXXX/summary.json[trajectory_indices]",
+            "source": split_source_desc,
             "search_rollouts": 20,
             "independent_rollouts": 20,
             "unused_splits": ["fit", "selection"],
         },
-        "initial_graph_source": "bayesian_dir/sample_XXXX/initial_adjacency.pt",
+        "initial_graph_source": init_source_desc,
+        "initial_threshold": initial_threshold,
         "arguments": {
             name: str(value) if isinstance(value, Path) else value
             for name, value in vars(args).items()
@@ -998,7 +1081,7 @@ def main(argv: list[str] | None = None) -> None:
 
     print(f"[RANK-FLIP] Repository root: {PROJECT_ROOT}", flush=True)
     print(f"[RANK-FLIP] Data root: {args.data_root}", flush=True)
-    print(f"[RANK-FLIP] A0 & split source dir: {args.bayesian_dir}", flush=True)
+    print(f"[RANK-FLIP] A0 source: {init_source_desc}", flush=True)
     print(
         f"[RANK-FLIP] Split={args.split} Dynamics={args.dynamics} Samples={len(indices)} seed={args.seed}",
         flush=True,
@@ -1017,6 +1100,10 @@ def main(argv: list[str] | None = None) -> None:
             dataset=dataset,
             sample_index=sample_index,
             bayesian_dir=args.bayesian_dir,
+            cache_root=args.cache_root,
+            kernel_checkpoint=args.kernel_checkpoint,
+            initial_threshold=initial_threshold,
+            seed=args.seed,
             edge_chunk_size=args.edge_chunk_size,
         )
         sample_summary = sample_result["summary"]
