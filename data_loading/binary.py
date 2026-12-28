@@ -1,7 +1,8 @@
-"""Data loading and variable-(R, T) batch sampling for the 15-dynamics binary datasets."""
+"""Data loading and variable-(R, T) batch sampling for the 14-dynamics binary datasets."""
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterator
 import json
 import math
@@ -38,15 +39,19 @@ def _deterministic_sample_seed(sampling_seed: int, sample_index: int) -> int:
 def _read_manifest_jsonl(manifest_path: Path) -> list[dict[str, Any]]:
     if not manifest_path.is_file():
         raise FileNotFoundError(f"binary dataset manifest not found: {manifest_path}")
-    records: list[dict[str, Any]] = []
     with manifest_path.open("r", encoding="utf-8") as handle:
-        for line in handle:
-            stripped = line.strip()
-            if stripped:
-                records.append(json.loads(stripped))
+        records = [json.loads(line) for line in handle if line.strip()]
     if not records:
         raise ValueError(f"manifest contains no graph records: {manifest_path}")
     return records
+
+
+def _load_adjacency_tensor(data_root: Path, graph_dir: str) -> torch.Tensor:
+    adjacency = np.load(data_root / graph_dir / "adjacency.npy").astype(
+        np.float32,
+        copy=False,
+    )
+    return torch.from_numpy(adjacency)
 
 
 def _extract_rollouts_mmap(
@@ -58,10 +63,8 @@ def _extract_rollouts_mmap(
     pool_start: int = 0,
     pool_end: int | None = None,
 ) -> np.ndarray:
-    """Read only the selected rollouts and T+1 steps from a [R_total, T_total+1, N] uint8 .npy."""
+    """Slice selected rollouts and T+1 steps via mmap from [R_total, T_total+1, N] uint8 .npy."""
     states_mm = np.load(states_path, mmap_mode="r")
-    if states_mm.ndim != 3:
-        raise ValueError(f"expected 3D states array [R, T+1, N], got {states_mm.shape}")
     total_rollouts, total_states, _ = states_mm.shape
     end = total_rollouts if pool_end is None else int(pool_end)
     if not (0 <= pool_start < end <= total_rollouts):
@@ -82,8 +85,7 @@ def _extract_rollouts_mmap(
             replace=False,
         )
 
-    # Slice [R, T+1, N] directly from mmap -> convert to float32 [R, N, T+1, 1].
-    # Keep all 4 dimensions intact even when R == 1.
+    # Read only selected rows and T+1 steps -> float32 [R, N, T+1, 1] (keeps R=1 dim).
     selected = np.array(
         states_mm[rollout_indices, : num_steps + 1, :],
         dtype=np.float32,
@@ -93,7 +95,7 @@ def _extract_rollouts_mmap(
 
 
 class BinaryStructuralDataset(Dataset):
-    """Small-graph binary dataset indexed solely from <split>/manifest.jsonl."""
+    """Small-graph binary dataset indexed lazily from <split>/manifest.jsonl."""
 
     def __init__(
         self,
@@ -105,13 +107,6 @@ class BinaryStructuralDataset(Dataset):
         sampling_seed: int = 42,
         dynamics: tuple[str, ...] = BINARY_DYNAMICS,
     ) -> None:
-        if default_rollouts <= 0 or default_steps <= 0:
-            raise ValueError("default_rollouts and default_steps must be positive")
-        if sampling_seed < 0:
-            raise ValueError("sampling_seed must be non-negative")
-        if not dynamics:
-            raise ValueError("dynamics must not be empty")
-
         self.split = str(split)
         self.data_root = Path(data_root).resolve()
         self.default_rollouts = int(default_rollouts)
@@ -119,63 +114,52 @@ class BinaryStructuralDataset(Dataset):
         self.sampling_seed = int(sampling_seed)
         self.dynamics = tuple(dynamics)
 
-        manifest_path = self.data_root / self.split / "manifest.jsonl"
-        self.graph_records = _read_manifest_jsonl(manifest_path)
+        self.graph_records = _read_manifest_jsonl(self.data_root / self.split / "manifest.jsonl")
+        self.total_rollouts = int(self.graph_records[0]["num_rollouts"])
+        self.max_steps = int(self.graph_records[0]["num_steps"])
+        if not (1 <= self.default_rollouts <= self.total_rollouts):
+            raise ValueError(
+                f"default_rollouts={self.default_rollouts} out of range [1, {self.total_rollouts}]"
+            )
+        if not (1 <= self.default_steps <= self.max_steps):
+            raise ValueError(
+                f"default_steps={self.default_steps} out of range [1, {self.max_steps}]"
+            )
 
-        stored_rollouts = {int(rec["num_rollouts"]) for rec in self.graph_records}
-        stored_steps = {int(rec["num_steps"]) for rec in self.graph_records}
-        if len(stored_rollouts) != 1 or len(stored_steps) != 1:
-            raise ValueError("all graphs in a split must share num_rollouts and num_steps")
-        self.total_rollouts = stored_rollouts.pop()
-        self.max_steps = stored_steps.pop()
-        if self.default_rollouts > self.total_rollouts:
-            raise ValueError("default_rollouts exceeds stored num_rollouts")
-        if self.default_steps > self.max_steps:
-            raise ValueError("default_steps exceeds stored num_steps")
-
-        self.samples: list[dict[str, Any]] = []
-        for graph_record in self.graph_records:
-            for dyn in self.dynamics:
-                self.samples.append(
-                    {
-                        "sample_index": len(self.samples),
-                        "graph_id": str(graph_record["graph_id"]),
-                        "graph_dir": str(graph_record["graph_dir"]),
-                        "graph_family": str(graph_record["graph_family"]),
-                        "source_num_nodes": int(graph_record["source_num_nodes"]),
-                        "num_nodes": int(graph_record["num_nodes"]),
-                        "target_mean_degree": int(graph_record["target_mean_degree"]),
-                        "actual_num_edges": int(graph_record["actual_num_edges"]),
-                        "actual_mean_degree": float(graph_record["actual_mean_degree"]),
-                        "edge_density": float(graph_record["edge_density"]),
-                        "maximum_degree": int(graph_record["maximum_degree"]),
-                        "replicate_id": int(graph_record["replicate_id"]),
-                        "pair_id": int(graph_record.get("pair_id", -1)),
-                        "dynamics": dyn,
-                    }
-                )
-
-        node_counts_per_graph = [int(rec["num_nodes"]) for rec in self.graph_records]
-        self.node_counts = sorted(set(node_counts_per_graph))
-        self.node_count_distribution = {
-            str(n): sum(value == n for value in node_counts_per_graph)
-            for n in self.node_counts
-        }
+        counts = Counter(int(rec["num_nodes"]) for rec in self.graph_records)
+        self.node_counts = sorted(counts)
+        self.node_count_distribution = {str(n): counts[n] for n in self.node_counts}
 
     def __len__(self) -> int:
-        return len(self.samples)
+        return len(self.graph_records) * len(self.dynamics)
+
+    def _locate(self, sample_index: int) -> tuple[dict[str, Any], str]:
+        graph_index, dynamics_index = divmod(sample_index, len(self.dynamics))
+        return self.graph_records[graph_index], self.dynamics[dynamics_index]
 
     def sample_num_nodes(self, sample_index: int) -> int:
-        return int(self.samples[sample_index]["num_nodes"])
+        return int(self.graph_records[sample_index // len(self.dynamics)]["num_nodes"])
 
     def sample_metadata(self, sample_index: int) -> dict[str, Any]:
-        return dict(self.samples[sample_index])
+        record, dynamics = self._locate(sample_index)
+        return {
+            "sample_index": int(sample_index),
+            "graph_id": str(record["graph_id"]),
+            "graph_dir": str(record["graph_dir"]),
+            "graph_family": str(record["graph_family"]),
+            "source_num_nodes": int(record["source_num_nodes"]),
+            "num_nodes": int(record["num_nodes"]),
+            "target_mean_degree": int(record["target_mean_degree"]),
+            "actual_num_edges": int(record["actual_num_edges"]),
+            "actual_mean_degree": float(record["actual_mean_degree"]),
+            "replicate_id": int(record["replicate_id"]),
+            "pair_id": int(record.get("pair_id", -1)),
+            "dynamics": dynamics,
+        }
 
     def load_adjacency(self, sample_index: int) -> torch.Tensor:
-        sample = self.samples[sample_index]
-        adj_path = self.data_root / sample["graph_dir"] / "adjacency.npy"
-        adjacency = np.load(adj_path).astype(np.float32, copy=False)
-        return torch.from_numpy(adjacency)
+        record, _ = self._locate(sample_index)
+        return _load_adjacency_tensor(self.data_root, str(record["graph_dir"]))
 
     def __getitem__(
         self,
@@ -187,27 +171,20 @@ class BinaryStructuralDataset(Dataset):
             sample_index = int(item)
             num_rollouts = self.default_rollouts
             num_steps = self.default_steps
-            rollout_seed = _deterministic_sample_seed(
-                self.sampling_seed,
-                sample_index,
-            )
+            rollout_seed = _deterministic_sample_seed(self.sampling_seed, sample_index)
 
-        sample = self.samples[sample_index]
-        graph_dir = self.data_root / sample["graph_dir"]
-        states_path = graph_dir / f"{sample['dynamics']}.npy"
-        adj_path = graph_dir / "adjacency.npy"
-
+        record, dynamics = self._locate(sample_index)
+        graph_dir = str(record["graph_dir"])
         x = _extract_rollouts_mmap(
-            states_path,
+            self.data_root / graph_dir / f"{dynamics}.npy",
             num_rollouts=int(num_rollouts),
             num_steps=int(num_steps),
             rollout_seed=int(rollout_seed),
         )
-        adjacency = np.load(adj_path).astype(np.float32, copy=False)
         return {
             "sample_index": int(sample_index),
             "x": torch.from_numpy(x),
-            "adjacency": torch.from_numpy(adjacency),
+            "adjacency": _load_adjacency_tensor(self.data_root, graph_dir),
         }
 
 
@@ -251,17 +228,16 @@ class BinarySameNodeCountBatchSampler(Sampler[list[tuple[int, int, int, int]]]):
         self.epoch = 0
 
         self.buckets: dict[int, list[int]] = {}
-        for sample_index in range(len(dataset)):
-            num_nodes = dataset.sample_num_nodes(sample_index)
-            self.buckets.setdefault(num_nodes, []).append(sample_index)
+        num_dynamics = len(dataset.dynamics)
+        for graph_idx, record in enumerate(dataset.graph_records):
+            num_nodes = int(record["num_nodes"])
+            base = graph_idx * num_dynamics
+            self.buckets.setdefault(num_nodes, []).extend(range(base, base + num_dynamics))
 
     def set_epoch(self, epoch: int) -> None:
-        if not isinstance(epoch, int) or epoch < 0:
-            raise ValueError("epoch must be a non-negative integer")
-        self.epoch = epoch
+        self.epoch = int(epoch)
 
     def __iter__(self) -> Iterator[list[tuple[int, int, int, int]]]:
-        # Dedicated sampler RNG stream kept independent from model/global RNG.
         rng = np.random.default_rng(
             np.random.SeedSequence([self.sampling_seed, self.epoch])
         )
@@ -323,16 +299,6 @@ def collate_binary_structural_batch(
     samples: list[dict[str, Any]],
 ) -> dict[str, torch.Tensor]:
     """Collate [R, N, T+1, 1] trajectories into [B, R, N, T+1, 1] without squeezing."""
-    if not samples:
-        raise ValueError("cannot collate an empty batch")
-    expected_x_shape = tuple(samples[0]["x"].shape)
-    expected_adj_shape = tuple(samples[0]["adjacency"].shape)
-    for sample in samples[1:]:
-        if tuple(sample["x"].shape) != expected_x_shape:
-            raise ValueError("all samples in a batch must share [R, N, T+1, 1] shape")
-        if tuple(sample["adjacency"].shape) != expected_adj_shape:
-            raise ValueError("all samples in a batch must share [N, N] adjacency shape")
-
     return {
         "sample_index": torch.tensor(
             [int(sample["sample_index"]) for sample in samples],
@@ -356,60 +322,69 @@ class LargeBinaryDynamicsDataset:
         self.split = str(split)
         self.data_root = Path(data_root).resolve()
         self.dynamics = tuple(dynamics)
-        manifest_path = self.data_root / self.split / "manifest.jsonl"
-        self.graph_records = _read_manifest_jsonl(manifest_path)
-
-        self.samples: list[dict[str, Any]] = []
-        for graph_record in self.graph_records:
-            num_rollouts = int(graph_record.get("num_rollouts", NUM_ROLLOUTS))
-            num_steps = int(graph_record.get("num_steps", NUM_STEPS))
-            inference_rollouts = int(
-                graph_record.get("inference_rollouts", LARGE_INFERENCE_ROLLOUTS)
-            )
-            evaluation_rollouts = int(
-                graph_record.get("evaluation_rollouts", LARGE_EVALUATION_ROLLOUTS)
-            )
-            if inference_rollouts + evaluation_rollouts != num_rollouts:
-                raise ValueError(
-                    f"invalid inference/evaluation rollout split in {graph_record['graph_id']}"
-                )
-            for dyn in self.dynamics:
-                self.samples.append(
-                    {
-                        "sample_index": len(self.samples),
-                        "graph_id": str(graph_record["graph_id"]),
-                        "split": str(graph_record["split"]),
-                        "graph_dir": str(graph_record["graph_dir"]),
-                        "graph_family": str(graph_record["graph_family"]),
-                        "source_num_nodes": int(graph_record["source_num_nodes"]),
-                        "num_nodes": int(graph_record["num_nodes"]),
-                        "target_mean_degree": int(graph_record["target_mean_degree"]),
-                        "actual_num_edges": int(graph_record["actual_num_edges"]),
-                        "actual_mean_degree": float(graph_record["actual_mean_degree"]),
-                        "edge_density": float(graph_record["edge_density"]),
-                        "maximum_degree": int(graph_record["maximum_degree"]),
-                        "replicate_id": int(graph_record["replicate_id"]),
-                        "pair_id": int(graph_record.get("pair_id", -1)),
-                        "num_rollouts": num_rollouts,
-                        "num_steps": num_steps,
-                        "inference_rollouts": inference_rollouts,
-                        "evaluation_rollouts": evaluation_rollouts,
-                        "dynamics": dyn,
-                    }
-                )
+        self.graph_records = _read_manifest_jsonl(self.data_root / self.split / "manifest.jsonl")
         self.graph_count = len(self.graph_records)
 
     def __len__(self) -> int:
-        return len(self.samples)
+        return self.graph_count * len(self.dynamics)
+
+    def _locate(self, sample_index: int) -> tuple[dict[str, Any], str]:
+        graph_index, dynamics_index = divmod(sample_index, len(self.dynamics))
+        return self.graph_records[graph_index], self.dynamics[dynamics_index]
 
     def sample_metadata(self, sample_index: int) -> dict[str, Any]:
-        return dict(self.samples[sample_index])
+        record, dynamics = self._locate(sample_index)
+        return {
+            "sample_index": int(sample_index),
+            "graph_id": str(record["graph_id"]),
+            "split": str(record["split"]),
+            "graph_dir": str(record["graph_dir"]),
+            "graph_family": str(record["graph_family"]),
+            "source_num_nodes": int(record["source_num_nodes"]),
+            "num_nodes": int(record["num_nodes"]),
+            "target_mean_degree": int(record["target_mean_degree"]),
+            "actual_num_edges": int(record["actual_num_edges"]),
+            "actual_mean_degree": float(record["actual_mean_degree"]),
+            "replicate_id": int(record["replicate_id"]),
+            "pair_id": int(record.get("pair_id", -1)),
+            "num_rollouts": int(record.get("num_rollouts", NUM_ROLLOUTS)),
+            "num_steps": int(record.get("num_steps", NUM_STEPS)),
+            "inference_rollouts": int(record.get("inference_rollouts", LARGE_INFERENCE_ROLLOUTS)),
+            "evaluation_rollouts": int(record.get("evaluation_rollouts", LARGE_EVALUATION_ROLLOUTS)),
+            "dynamics": dynamics,
+        }
 
     def load_adjacency(self, sample_index: int) -> torch.Tensor:
-        sample = self.samples[sample_index]
-        adj_path = self.data_root / sample["graph_dir"] / "adjacency.npy"
-        adjacency = np.load(adj_path).astype(np.float32, copy=False)
-        return torch.from_numpy(adjacency)
+        record, _ = self._locate(sample_index)
+        return _load_adjacency_tensor(self.data_root, str(record["graph_dir"]))
+
+    def _load_pool_x(
+        self,
+        sample_index: int,
+        *,
+        pool: str,
+        num_rollouts: int | None,
+        num_steps: int | None,
+        rollout_seed: int | None,
+    ) -> torch.Tensor:
+        record, dynamics = self._locate(sample_index)
+        total_rollouts = int(record.get("num_rollouts", NUM_ROLLOUTS))
+        inference_rollouts = int(record.get("inference_rollouts", LARGE_INFERENCE_ROLLOUTS))
+        if pool == "inference":
+            pool_start, pool_end = 0, inference_rollouts
+        else:
+            pool_start, pool_end = inference_rollouts, total_rollouts
+        selected_rollouts = (pool_end - pool_start) if num_rollouts is None else int(num_rollouts)
+        selected_steps = int(record.get("num_steps", NUM_STEPS)) if num_steps is None else int(num_steps)
+        x = _extract_rollouts_mmap(
+            self.data_root / str(record["graph_dir"]) / f"{dynamics}.npy",
+            num_rollouts=selected_rollouts,
+            num_steps=selected_steps,
+            rollout_seed=rollout_seed,
+            pool_start=pool_start,
+            pool_end=pool_end,
+        )
+        return torch.from_numpy(x)
 
     def load_inference_x(
         self,
@@ -420,20 +395,13 @@ class LargeBinaryDynamicsDataset:
         rollout_seed: int | None = None,
     ) -> torch.Tensor:
         """Load trajectories [R, N, T+1, 1] from the first 400 rollouts reserved for inference."""
-        sample = self.samples[sample_index]
-        pool_end = int(sample["inference_rollouts"])
-        selected_rollouts = pool_end if num_rollouts is None else int(num_rollouts)
-        selected_steps = int(sample["num_steps"]) if num_steps is None else int(num_steps)
-        states_path = self.data_root / sample["graph_dir"] / f"{sample['dynamics']}.npy"
-        x = _extract_rollouts_mmap(
-            states_path,
-            num_rollouts=selected_rollouts,
-            num_steps=selected_steps,
+        return self._load_pool_x(
+            sample_index,
+            pool="inference",
+            num_rollouts=num_rollouts,
+            num_steps=num_steps,
             rollout_seed=rollout_seed,
-            pool_start=0,
-            pool_end=pool_end,
         )
-        return torch.from_numpy(x)
 
     def load_evaluation_x(
         self,
@@ -444,19 +412,10 @@ class LargeBinaryDynamicsDataset:
         rollout_seed: int | None = None,
     ) -> torch.Tensor:
         """Load trajectories [R, N, T+1, 1] from the last 100 rollouts reserved for evaluation."""
-        sample = self.samples[sample_index]
-        pool_start = int(sample["inference_rollouts"])
-        pool_end = int(sample["num_rollouts"])
-        pool_size = pool_end - pool_start
-        selected_rollouts = pool_size if num_rollouts is None else int(num_rollouts)
-        selected_steps = int(sample["num_steps"]) if num_steps is None else int(num_steps)
-        states_path = self.data_root / sample["graph_dir"] / f"{sample['dynamics']}.npy"
-        x = _extract_rollouts_mmap(
-            states_path,
-            num_rollouts=selected_rollouts,
-            num_steps=selected_steps,
+        return self._load_pool_x(
+            sample_index,
+            pool="evaluation",
+            num_rollouts=num_rollouts,
+            num_steps=num_steps,
             rollout_seed=rollout_seed,
-            pool_start=pool_start,
-            pool_end=pool_end,
         )
-        return torch.from_numpy(x)

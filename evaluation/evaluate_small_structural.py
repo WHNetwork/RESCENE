@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 from collections.abc import Callable
 import csv
 import json
@@ -36,6 +37,7 @@ from modeling.small_structural import (  # noqa: E402
 
 DATA_ROOT = PROJECT_ROOT / "data_generation" / "data" / "small_binary"
 CHECKPOINT_PATH = PROJECT_ROOT / "runs" / "stage1_binary" / "best.pt"
+DEFAULT_EVAL_SEED = 42
 THRESHOLD_CANDIDATES: tuple[float, ...] = tuple(round(0.05 * i, 2) for i in range(1, 20))
 SCALAR_METRIC_KEYS: tuple[str, ...] = (
     "average_precision",
@@ -139,6 +141,84 @@ def aggregate_sample_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def build_eval_loader(
+    split: str,
+    data_root: Path,
+    *,
+    batch_size: int,
+    num_workers: int,
+    eval_rollouts: int,
+    eval_steps: int,
+    sampling_seed: int,
+    pin_memory: bool,
+) -> tuple[BinaryStructuralDataset, DataLoader]:
+    """Construct the deterministic fixed-(R, T) dataset and loader shared by val/test/eval."""
+    dataset = BinaryStructuralDataset(
+        split=split,
+        data_root=data_root,
+        default_rollouts=eval_rollouts,
+        default_steps=eval_steps,
+        sampling_seed=sampling_seed,
+    )
+    sampler = BinarySameNodeCountBatchSampler(
+        dataset,
+        batch_size,
+        shuffle=False,
+        r_min=eval_rollouts,
+        r_max=eval_rollouts,
+        t_min=eval_steps,
+        t_max=eval_steps,
+        sampling_seed=sampling_seed,
+        fixed_sample_seeds=True,
+    )
+    loader = DataLoader(
+        dataset,
+        batch_sampler=sampler,
+        num_workers=num_workers,
+        collate_fn=collate_binary_structural_batch,
+        pin_memory=pin_memory,
+    )
+    return dataset, loader
+
+
+def resolve_eval_sampling(
+    checkpoint: dict[str, Any],
+    *,
+    eval_rollouts: int | None = None,
+    eval_steps: int | None = None,
+    seed: int | None = None,
+) -> tuple[int, int, int, dict[str, str]]:
+    """Resolve evaluation sampling parameters: CLI > checkpoint eval_sampling > defaults."""
+    training_cfg = checkpoint.get("training_configuration")
+    ckpt_eval = (
+        training_cfg.get("eval_sampling", {})
+        if isinstance(training_cfg, dict) and isinstance(training_cfg.get("eval_sampling"), dict)
+        else {}
+    )
+
+    def _pick(
+        cli_val: int | None,
+        ckpt_key: str,
+        default_val: int,
+    ) -> tuple[int, str]:
+        if cli_val is not None:
+            return int(cli_val), "cli"
+        if ckpt_key in ckpt_eval:
+            return int(ckpt_eval[ckpt_key]), "checkpoint"
+        return default_val, "default"
+
+    resolved_rollouts, rollouts_src = _pick(eval_rollouts, "rollouts", EVAL_ROLLOUTS)
+    resolved_steps, steps_src = _pick(eval_steps, "steps", EVAL_STEPS)
+    resolved_seed, seed_src = _pick(seed, "sampling_seed", DEFAULT_EVAL_SEED)
+    if resolved_rollouts <= 0 or resolved_steps <= 0 or resolved_seed < 0:
+        raise ValueError("eval_rollouts and eval_steps must be positive and seed non-negative")
+    return resolved_rollouts, resolved_steps, resolved_seed, {
+        "eval_rollouts": rollouts_src,
+        "eval_steps": steps_src,
+        "seed": seed_src,
+    }
+
+
 def evaluate_binary_structural_model(
     model: RESCENESmallStructuralModel,
     loader: DataLoader,
@@ -175,6 +255,7 @@ def evaluate_binary_structural_model(
         from evaluation.reporting import sample_figures as sample_figures_fn
 
     dataset: BinaryStructuralDataset = loader.dataset
+    non_blocking = device.type == "cuda"
     progress = tqdm(
         loader,
         desc=description,
@@ -185,13 +266,12 @@ def evaluate_binary_structural_model(
     )
     with torch.no_grad():
         for batch in progress:
-            x = batch["x"].to(device, non_blocking=device.type == "cuda")
-            adjacency = batch["adjacency"].to(device, non_blocking=device.type == "cuda")
+            x = batch["x"].to(device, non_blocking=non_blocking)
+            adjacency = batch["adjacency"].to(device, non_blocking=non_blocking)
             logits = model(x)
             batch_size = int(x.shape[0])
             if loss_fn is not None:
-                loss = loss_fn(logits, adjacency)
-                loss_sum += float(loss.item()) * batch_size
+                loss_sum += float(loss_fn(logits, adjacency).item()) * batch_size
 
             labels_np = upper_triangle(adjacency).cpu().numpy()
             scores_np = torch.sigmoid(upper_triangle(logits)).cpu().numpy()
@@ -212,14 +292,12 @@ def evaluate_binary_structural_model(
                     labels_np[row_idx],
                     scores_np[row_idx],
                 )
-                true_density = float(np.mean(labels_np[row_idx]))
-                ranking_records.append((ap, pr_auc, roc_auc, true_density))
+                ranking_records.append((ap, pr_auc, roc_auc, float(np.mean(labels_np[row_idx]))))
                 if sample_figures_fn is not None and collect_figures_dir is not None:
-                    meta = dataset.sample_metadata(sample_index)
                     sample_paths.extend(
                         sample_figures_fn(
                             collect_figures_dir,
-                            meta,
+                            dataset.sample_metadata(sample_index),
                             adjacency[row_idx],
                             torch.sigmoid(logits[row_idx]),
                             seen_plot_groups,
@@ -227,9 +305,6 @@ def evaluate_binary_structural_model(
                     )
 
             sample_count += batch_size
-
-    if sample_count == 0:
-        raise ValueError(f"{description} loader produced zero samples")
 
     all_f1 = np.concatenate(f1_batches, axis=0)
     all_jaccard = np.concatenate(jaccard_batches, axis=0)
@@ -254,31 +329,37 @@ def evaluate_binary_structural_model(
         chosen_threshold = float(selected_threshold)
 
     records: list[dict[str, Any]] = []
+    dyn_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    family_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    node_groups: dict[int, list[dict[str, Any]]] = defaultdict(list)
+
     for pos, sample_index in enumerate(sample_indices):
         meta = dataset.sample_metadata(sample_index)
         ap, pr_auc, roc_auc, true_density = ranking_records[pos]
-        records.append(
-            {
-                "sample_index": int(sample_index),
-                "graph_id": meta["graph_id"],
-                "graph_dir": meta["graph_dir"],
-                "dynamics": meta["dynamics"],
-                "graph_family": meta["graph_family"],
-                "source_num_nodes": int(meta["source_num_nodes"]),
-                "num_nodes": int(meta["num_nodes"]),
-                "target_mean_degree": int(meta["target_mean_degree"]),
-                "selected_threshold": chosen_threshold,
-                "average_precision": ap,
-                "pr_auc": pr_auc,
-                "roc_auc": roc_auc,
-                "precision": float(all_precision[pos, best_idx]),
-                "recall": float(all_recall[pos, best_idx]),
-                "f1": float(all_f1[pos, best_idx]),
-                "jaccard": float(all_jaccard[pos, best_idx]),
-                "true_density": true_density,
-                "predicted_density": float(all_pred_density[pos, best_idx]),
-            }
-        )
+        record = {
+            "sample_index": int(sample_index),
+            "graph_id": meta["graph_id"],
+            "graph_dir": meta["graph_dir"],
+            "dynamics": meta["dynamics"],
+            "graph_family": meta["graph_family"],
+            "source_num_nodes": int(meta["source_num_nodes"]),
+            "num_nodes": int(meta["num_nodes"]),
+            "target_mean_degree": int(meta["target_mean_degree"]),
+            "selected_threshold": chosen_threshold,
+            "average_precision": ap,
+            "pr_auc": pr_auc,
+            "roc_auc": roc_auc,
+            "precision": float(all_precision[pos, best_idx]),
+            "recall": float(all_recall[pos, best_idx]),
+            "f1": float(all_f1[pos, best_idx]),
+            "jaccard": float(all_jaccard[pos, best_idx]),
+            "true_density": true_density,
+            "predicted_density": float(all_pred_density[pos, best_idx]),
+        }
+        records.append(record)
+        dyn_groups[record["dynamics"]].append(record)
+        family_groups[record["graph_family"]].append(record)
+        node_groups[record["num_nodes"]].append(record)
 
     overall = aggregate_sample_metrics(records)
     overall["selected_threshold"] = chosen_threshold
@@ -286,35 +367,22 @@ def evaluate_binary_structural_model(
     if mean_loss is not None:
         overall["loss"] = float(mean_loss)
 
-    present_dynamics = {record["dynamics"] for record in records}
-    ordered_dynamics = [dyn for dyn in BINARY_DYNAMICS if dyn in present_dynamics]
-    for dyn in sorted(present_dynamics - set(ordered_dynamics)):
-        ordered_dynamics.append(dyn)
-
-    by_dynamics = {
-        dyn: aggregate_sample_metrics(
-            [record for record in records if record["dynamics"] == dyn]
-        )
-        for dyn in ordered_dynamics
-    }
-    by_graph_family = {
-        family: aggregate_sample_metrics(
-            [record for record in records if record["graph_family"] == family]
-        )
-        for family in sorted({str(record["graph_family"]) for record in records})
-    }
-    by_num_nodes = {
-        str(num_nodes): aggregate_sample_metrics(
-            [record for record in records if int(record["num_nodes"]) == num_nodes]
-        )
-        for num_nodes in sorted({int(record["num_nodes"]) for record in records})
-    }
+    ordered_dynamics = [dyn for dyn in BINARY_DYNAMICS if dyn in dyn_groups]
+    ordered_dynamics.extend(sorted(set(dyn_groups) - set(ordered_dynamics)))
 
     return {
         "overall": overall,
-        "by_dynamics": by_dynamics,
-        "by_graph_family": by_graph_family,
-        "by_num_nodes": by_num_nodes,
+        "by_dynamics": {
+            dyn: aggregate_sample_metrics(dyn_groups[dyn]) for dyn in ordered_dynamics
+        },
+        "by_graph_family": {
+            family: aggregate_sample_metrics(family_groups[family])
+            for family in sorted(family_groups)
+        },
+        "by_num_nodes": {
+            str(num_nodes): aggregate_sample_metrics(node_groups[num_nodes])
+            for num_nodes in sorted(node_groups)
+        },
         "selected_threshold": chosen_threshold,
         "loss": mean_loss,
         "per_sample": records,
@@ -329,13 +397,75 @@ def write_json(path: Path, value: Any) -> None:
 
 
 def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
-    if not rows:
-        raise ValueError(f"cannot write empty CSV: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
+
+
+def save_evaluation_outputs(
+    output_dir: Path,
+    results: dict[str, Any],
+    *,
+    checkpoint_path: Path,
+    model_version: str | None,
+    checkpoint_epoch: int | None,
+    data_root: Path,
+    split: str,
+    batch_size: int,
+    num_workers: int,
+    eval_rollouts: int,
+    eval_steps: int,
+    sampling_seed: int,
+    selected_threshold: float,
+    eval_seconds: float,
+    eval_sampling_sources: dict[str, str] | None = None,
+    extra_config: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Save summary.json, per_sample.csv, and config.json in one shared format."""
+    summary: dict[str, Any] = {
+        "checkpoint": str(checkpoint_path),
+        "model_version": model_version,
+        "checkpoint_epoch": checkpoint_epoch,
+        "data_root": str(data_root),
+        "split": split,
+        "eval_rollouts": eval_rollouts,
+        "eval_steps": eval_steps,
+        "seed": sampling_seed,
+        "selected_threshold": selected_threshold,
+        "threshold_source": "checkpoint_validation_selected_threshold",
+        "evaluation_seconds": eval_seconds,
+        "overall": results["overall"],
+        "by_dynamics": results["by_dynamics"],
+        "by_graph_family": results["by_graph_family"],
+        "by_num_nodes": results["by_num_nodes"],
+    }
+    config: dict[str, Any] = {
+        "checkpoint": str(checkpoint_path),
+        "model_version": model_version,
+        "checkpoint_epoch": checkpoint_epoch,
+        "data_root": str(data_root),
+        "split": split,
+        "batch_size": batch_size,
+        "num_workers": num_workers,
+        "eval_rollouts": eval_rollouts,
+        "eval_steps": eval_steps,
+        "seed": sampling_seed,
+        "validation_selected_threshold": selected_threshold,
+        "sample_count": len(results["per_sample"]),
+    }
+    if eval_sampling_sources is not None:
+        summary["eval_sampling_sources"] = eval_sampling_sources
+        config["eval_sampling_sources"] = eval_sampling_sources
+    if extra_config:
+        config.update(extra_config)
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    write_json(output_dir / "config.json", config)
+    write_csv(output_dir / "per_sample.csv", results["per_sample"])
+    write_json(output_dir / "summary.json", summary)
+    return summary, config
 
 
 def _parse_args() -> argparse.Namespace:
@@ -348,9 +478,24 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--num-workers", type=int, default=0)
-    parser.add_argument("--eval-rollouts", type=int, default=EVAL_ROLLOUTS)
-    parser.add_argument("--eval-steps", type=int, default=EVAL_STEPS)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--eval-rollouts",
+        type=int,
+        default=None,
+        help="Rollouts per sample (defaults to checkpoint eval_sampling.rollouts, else 100).",
+    )
+    parser.add_argument(
+        "--eval-steps",
+        type=int,
+        default=None,
+        help="Steps per rollout (defaults to checkpoint eval_sampling.steps, else 10).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Evaluation sampling seed (defaults to checkpoint eval_sampling.sampling_seed, else 42).",
+    )
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument(
         "--swanlab-mode",
@@ -364,11 +509,6 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = _parse_args()
-    if args.batch_size <= 0:
-        raise ValueError("batch_size must be positive")
-    if args.num_workers < 0:
-        raise ValueError("num_workers must be non-negative")
-
     checkpoint_path = args.checkpoint.resolve()
     data_root = args.data_root.resolve()
     output_dir = (
@@ -381,38 +521,22 @@ def main() -> None:
         raise RuntimeError(f"CUDA device {args.device!r} was requested, but CUDA is unavailable")
 
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    for field in (
-        "model_config",
-        "model_state_dict",
-        "validation_selected_threshold",
-    ):
-        if field not in checkpoint:
-            raise KeyError(f"checkpoint is missing required key: {field}")
     validation_threshold = float(checkpoint["validation_selected_threshold"])
+    eval_rollouts, eval_steps, sampling_seed, sources = resolve_eval_sampling(
+        checkpoint,
+        eval_rollouts=args.eval_rollouts,
+        eval_steps=args.eval_steps,
+        seed=args.seed,
+    )
 
-    dataset = BinaryStructuralDataset(
-        split=args.split,
-        data_root=data_root,
-        default_rollouts=args.eval_rollouts,
-        default_steps=args.eval_steps,
-        sampling_seed=args.seed,
-    )
-    sampler = BinarySameNodeCountBatchSampler(
-        dataset,
-        args.batch_size,
-        shuffle=False,
-        r_min=args.eval_rollouts,
-        r_max=args.eval_rollouts,
-        t_min=args.eval_steps,
-        t_max=args.eval_steps,
-        sampling_seed=args.seed,
-        fixed_sample_seeds=True,
-    )
-    loader = DataLoader(
-        dataset,
-        batch_sampler=sampler,
+    _, loader = build_eval_loader(
+        args.split,
+        data_root,
+        batch_size=args.batch_size,
         num_workers=args.num_workers,
-        collate_fn=collate_binary_structural_batch,
+        eval_rollouts=eval_rollouts,
+        eval_steps=eval_steps,
+        sampling_seed=sampling_seed,
         pin_memory=device.type == "cuda",
     )
 
@@ -430,44 +554,28 @@ def main() -> None:
     )
     eval_seconds = time.perf_counter() - started
 
-    summary = {
-        "checkpoint": str(checkpoint_path),
-        "model_version": checkpoint.get("model_version"),
-        "checkpoint_epoch": checkpoint.get("epoch"),
-        "data_root": str(data_root),
-        "split": args.split,
-        "eval_rollouts": args.eval_rollouts,
-        "eval_steps": args.eval_steps,
-        "selected_threshold": validation_threshold,
-        "threshold_source": "checkpoint_validation_selected_threshold",
-        "evaluation_seconds": eval_seconds,
-        "overall": results["overall"],
-        "by_dynamics": results["by_dynamics"],
-        "by_graph_family": results["by_graph_family"],
-        "by_num_nodes": results["by_num_nodes"],
-    }
-    config = {
-        "checkpoint": str(checkpoint_path),
-        "model_version": checkpoint.get("model_version"),
-        "checkpoint_epoch": checkpoint.get("epoch"),
-        "data_root": str(data_root),
-        "split": args.split,
-        "batch_size": args.batch_size,
-        "num_workers": args.num_workers,
-        "eval_rollouts": args.eval_rollouts,
-        "eval_steps": args.eval_steps,
-        "seed": args.seed,
-        "validation_selected_threshold": validation_threshold,
-        "sample_count": len(results["per_sample"]),
-        "swanlab_mode": args.swanlab_mode,
-        "swanlab_project": args.swanlab_project,
-        "swanlab_experiment_name": args.swanlab_experiment_name,
-    }
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    write_json(output_dir / "config.json", config)
-    write_csv(output_dir / "per_sample.csv", results["per_sample"])
-    write_json(output_dir / "summary.json", summary)
+    summary, config = save_evaluation_outputs(
+        output_dir,
+        results,
+        checkpoint_path=checkpoint_path,
+        model_version=checkpoint.get("model_version"),
+        checkpoint_epoch=checkpoint.get("epoch"),
+        data_root=data_root,
+        split=args.split,
+        batch_size=args.batch_size,
+        num_workers=args.num_workers,
+        eval_rollouts=eval_rollouts,
+        eval_steps=eval_steps,
+        sampling_seed=sampling_seed,
+        selected_threshold=validation_threshold,
+        eval_seconds=eval_seconds,
+        eval_sampling_sources=sources,
+        extra_config={
+            "swanlab_mode": args.swanlab_mode,
+            "swanlab_project": args.swanlab_project,
+            "swanlab_experiment_name": args.swanlab_experiment_name,
+        },
+    )
 
     if args.swanlab_mode != "disabled":
         from evaluation.reporting import publish
@@ -484,11 +592,7 @@ def main() -> None:
         )
 
     overall = results["overall"]
-    roc_auc_text = (
-        f"{overall['roc_auc']:.6f}"
-        if overall["roc_auc"] is not None
-        else "N/A"
-    )
+    roc_auc_text = f"{overall['roc_auc']:.6f}" if overall["roc_auc"] is not None else "N/A"
     print(
         f"Split={args.split} | samples={overall['sample_count']} | "
         f"AP={overall['average_precision']:.6f} | "

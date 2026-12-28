@@ -36,9 +36,10 @@ from data_loading.binary import (  # noqa: E402
 from evaluation.evaluate_small_structural import (  # noqa: E402
     SCALAR_METRIC_KEYS,
     THRESHOLD_CANDIDATES,
+    build_eval_loader,
     evaluate_binary_structural_model,
+    save_evaluation_outputs,
     upper_triangle,
-    write_csv,
     write_json,
 )
 from modeling.small_structural import (  # noqa: E402
@@ -118,9 +119,7 @@ def graph_balanced_bce(
     logits: torch.Tensor,
     adjacency: torch.Tensor,
 ) -> torch.Tensor:
-    """Graph-level class-balanced BCEWithLogits over strict upper-triangle pairs."""
-    if logits.ndim != 3 or logits.shape != adjacency.shape:
-        raise ValueError("logits and adjacency must have matching [B, N, N] shapes")
+    """Vectorized graph-level class-balanced BCEWithLogits over strict upper-triangle pairs."""
     upper_logits = upper_triangle(logits)
     upper_targets = upper_triangle(adjacency)
     pair_losses = F.binary_cross_entropy_with_logits(
@@ -128,25 +127,22 @@ def graph_balanced_bce(
         upper_targets,
         reduction="none",
     )
-    graph_losses = []
-    for graph_index in range(int(logits.shape[0])):
-        positive_mask = upper_targets[graph_index] == 1
-        negative_mask = upper_targets[graph_index] == 0
-        has_positive = bool(positive_mask.any())
-        has_negative = bool(negative_mask.any())
-        if has_positive and has_negative:
-            graph_loss = (
-                0.5 * pair_losses[graph_index][positive_mask].mean()
-                + 0.5 * pair_losses[graph_index][negative_mask].mean()
-            )
-        elif has_positive:
-            graph_loss = pair_losses[graph_index][positive_mask].mean()
-        elif has_negative:
-            graph_loss = pair_losses[graph_index][negative_mask].mean()
-        else:
-            raise ValueError("graph has no upper-triangle node pairs")
-        graph_losses.append(graph_loss)
-    return torch.stack(graph_losses).mean()
+    pos_mask = upper_targets == 1
+    neg_mask = ~pos_mask
+    pos_count = pos_mask.sum(dim=1)
+    neg_count = neg_mask.sum(dim=1)
+
+    pos_mean = (pair_losses * pos_mask).sum(dim=1) / pos_count.clamp_min(1)
+    neg_mean = (pair_losses * neg_mask).sum(dim=1) / neg_count.clamp_min(1)
+
+    has_pos = pos_count > 0
+    has_neg = neg_count > 0
+    graph_losses = torch.where(
+        has_pos & has_neg,
+        0.5 * (pos_mean + neg_mean),
+        torch.where(has_pos, pos_mean, neg_mean),
+    )
+    return graph_losses.mean()
 
 
 def train_one_epoch(
@@ -158,6 +154,7 @@ def train_one_epoch(
     model.train()
     loss_sum = 0.0
     sample_count = 0
+    non_blocking = device.type == "cuda"
     progress = tqdm(
         loader,
         desc="Training",
@@ -167,18 +164,19 @@ def train_one_epoch(
         leave=True,
     )
     for batch in progress:
-        x = batch["x"].to(device, non_blocking=device.type == "cuda")
-        adjacency = batch["adjacency"].to(device, non_blocking=device.type == "cuda")
+        x = batch["x"].to(device, non_blocking=non_blocking)
+        adjacency = batch["adjacency"].to(device, non_blocking=non_blocking)
         optimizer.zero_grad()
-        logits = model(x)
-        loss = graph_balanced_bce(logits, adjacency)
+        loss = graph_balanced_bce(model(x), adjacency)
         loss.backward()
         optimizer.step()
+
+        loss_value = float(loss.item())
         batch_size = int(x.shape[0])
-        loss_sum += float(loss.item()) * batch_size
+        loss_sum += loss_value * batch_size
         sample_count += batch_size
         progress.set_postfix(
-            loss=f"{loss.item():.4f}",
+            loss=f"{loss_value:.4f}",
             R=int(x.shape[1]),
             T=int(x.shape[3]) - 1,
         )
@@ -193,25 +191,14 @@ def _set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def _write_history(path: Path, rows: list[dict[str, Any]]) -> None:
+def _init_history_csv(path: Path) -> None:
     with path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=HISTORY_FIELDS)
-        writer.writeheader()
-        writer.writerows(rows)
+        csv.DictWriter(handle, fieldnames=HISTORY_FIELDS).writeheader()
 
 
-def _runtime_info(model: torch.nn.Module, device: torch.device) -> dict[str, Any]:
-    return {
-        "run_command": [sys.executable, *sys.argv],
-        "python_version": sys.version.split()[0],
-        "torch_version": torch.__version__,
-        "numpy_version": np.__version__,
-        "cuda_version": torch.version.cuda,
-        "device_name": (
-            torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu"
-        ),
-        "parameter_count": sum(parameter.numel() for parameter in model.parameters()),
-    }
+def _append_history_row(path: Path, row: dict[str, Any]) -> None:
+    with path.open("a", newline="", encoding="utf-8") as handle:
+        csv.DictWriter(handle, fieldnames=HISTORY_FIELDS).writerow(row)
 
 
 def _metric_log_values(
@@ -267,18 +254,10 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = _parse_args()
-    if args.epochs <= 0:
-        raise ValueError("epochs must be positive")
-    if args.batch_size <= 0:
-        raise ValueError("batch_size must be positive")
-    if args.learning_rate <= 0:
-        raise ValueError("learning_rate must be positive")
-    if args.weight_decay < 0:
-        raise ValueError("weight_decay must be non-negative")
-    if args.seed < 0:
-        raise ValueError("seed must be non-negative")
-    if args.num_workers < 0:
-        raise ValueError("num_workers must be non-negative")
+    if args.epochs <= 0 or args.batch_size <= 0 or args.learning_rate <= 0:
+        raise ValueError("epochs, batch_size, and learning_rate must be positive")
+    if args.weight_decay < 0 or args.seed < 0 or args.num_workers < 0:
+        raise ValueError("weight_decay, seed, and num_workers must be non-negative")
 
     _set_seed(args.seed)
     device = torch.device(args.device)
@@ -286,6 +265,7 @@ def main() -> None:
         raise RuntimeError(
             f"CUDA device {args.device!r} was requested, but CUDA is unavailable"
         )
+    pin_memory = device.type == "cuda"
 
     data_root = args.data_root.resolve()
     output_dir = args.output_dir.resolve()
@@ -298,15 +278,7 @@ def main() -> None:
         default_steps=args.eval_steps,
         sampling_seed=args.seed,
     )
-    validation_dataset = BinaryStructuralDataset(
-        split="validation",
-        data_root=data_root,
-        default_rollouts=args.eval_rollouts,
-        default_steps=args.eval_steps,
-        sampling_seed=args.seed,
-    )
-
-    # Keep sampler RNG streams independent from model training RNG.
+    # Keep sampler RNG stream independent from model training RNG.
     train_sampler = BinarySameNodeCountBatchSampler(
         train_dataset,
         args.batch_size,
@@ -318,31 +290,22 @@ def main() -> None:
         sampling_seed=args.seed + 10_000,
         fixed_sample_seeds=False,
     )
-    validation_sampler = BinarySameNodeCountBatchSampler(
-        validation_dataset,
-        args.batch_size,
-        shuffle=False,
-        r_min=args.eval_rollouts,
-        r_max=args.eval_rollouts,
-        t_min=args.eval_steps,
-        t_max=args.eval_steps,
-        sampling_seed=args.seed,
-        fixed_sample_seeds=True,
-    )
-
     train_loader = DataLoader(
         train_dataset,
         batch_sampler=train_sampler,
         num_workers=args.num_workers,
         collate_fn=collate_binary_structural_batch,
-        pin_memory=device.type == "cuda",
+        pin_memory=pin_memory,
     )
-    validation_loader = DataLoader(
-        validation_dataset,
-        batch_sampler=validation_sampler,
+    validation_dataset, validation_loader = build_eval_loader(
+        "validation",
+        data_root,
+        batch_size=args.batch_size,
         num_workers=args.num_workers,
-        collate_fn=collate_binary_structural_batch,
-        pin_memory=device.type == "cuda",
+        eval_rollouts=args.eval_rollouts,
+        eval_steps=args.eval_steps,
+        sampling_seed=args.seed,
+        pin_memory=pin_memory,
     )
 
     model = RESCENESmallStructuralModel(**MODEL_CONFIG).to(device)
@@ -365,8 +328,6 @@ def main() -> None:
         "validation_graph_count": len(validation_dataset.graph_records),
         "train_sample_count": len(train_dataset),
         "validation_sample_count": len(validation_dataset),
-        "train_node_counts": train_dataset.node_counts,
-        "validation_node_counts": validation_dataset.node_counts,
         "train_actual_node_count_distribution": train_dataset.node_count_distribution,
         "validation_actual_node_count_distribution": validation_dataset.node_count_distribution,
         "train_sampling": {
@@ -374,16 +335,15 @@ def main() -> None:
             "r_max": args.train_r_max,
             "t_min": args.train_t_min,
             "t_max": args.train_t_max,
-            "independent_r_t": True,
             "sampler_seed": args.seed + 10_000,
         },
         "eval_sampling": {
             "rollouts": args.eval_rollouts,
             "steps": args.eval_steps,
             "sampling_seed": args.seed,
-            "fixed_per_sample": True,
         },
         "model_config": dict(MODEL_CONFIG),
+        "parameter_count": sum(parameter.numel() for parameter in model.parameters()),
         "epochs": args.epochs,
         "batch_size": args.batch_size,
         "num_workers": args.num_workers,
@@ -392,10 +352,7 @@ def main() -> None:
         "optimizer": "AdamW",
         "seed": args.seed,
         "loss": "graph_balanced_bce",
-        "graph_loss_positive_weight": 0.5,
-        "graph_loss_negative_weight": 0.5,
         "selection_metric": "validation_average_precision",
-        "threshold_selection": "validation_macro_f1_then_jaccard_then_smaller_threshold",
         "threshold_candidates": list(THRESHOLD_CANDIDATES),
         "device": str(device),
         "swanlab": {
@@ -403,7 +360,6 @@ def main() -> None:
             "project": args.swanlab_project,
             "experiment_name": experiment_name,
         },
-        **_runtime_info(model, device),
     }
 
     swanlab_module = None
@@ -419,10 +375,12 @@ def main() -> None:
             logdir=str(output_dir / "swanlog"),
             mode=args.swanlab_mode,
         )
-        configuration["swanlab"]["version"] = getattr(swanlab_module, "__version__", None)
         configuration["swanlab"]["run_id"] = getattr(run, "id", None)
 
     write_json(output_dir / "config.json", configuration)
+    history_path = output_dir / "history.csv"
+    _init_history_csv(history_path)
+
     print(
         f"Stage 1 binary training | output={output_dir} | "
         f"train={len(train_dataset)} samples ({len(train_dataset.graph_records)} graphs) | "
@@ -430,7 +388,6 @@ def main() -> None:
         f"R in [{args.train_r_min}, {args.train_r_max}], T in [{args.train_t_min}, {args.train_t_max}]"
     )
 
-    history: list[dict[str, Any]] = []
     best_average_precision = -float("inf")
     best_epoch = 0
     best_threshold = 0.0
@@ -511,8 +468,7 @@ def main() -> None:
                 "best_validation_average_precision": best_average_precision,
                 "best_threshold": best_threshold,
             }
-            history.append(row)
-            _write_history(output_dir / "history.csv", history)
+            _append_history_row(history_path, row)
 
             if swanlab_module is not None:
                 swanlab_module.log(
@@ -540,38 +496,20 @@ def main() -> None:
             )
 
         if not args.skip_test:
-            best_checkpoint = torch.load(
-                output_dir / "best.pt",
-                map_location="cpu",
-                weights_only=False,
-            )
+            best_path = output_dir / "best.pt"
+            best_checkpoint = torch.load(best_path, map_location="cpu", weights_only=False)
             model.load_state_dict(best_checkpoint["model_state_dict"], strict=True)
             best_val_threshold = float(best_checkpoint["validation_selected_threshold"])
 
-            test_dataset = BinaryStructuralDataset(
-                split="test",
-                data_root=data_root,
-                default_rollouts=args.eval_rollouts,
-                default_steps=args.eval_steps,
-                sampling_seed=args.seed,
-            )
-            test_sampler = BinarySameNodeCountBatchSampler(
-                test_dataset,
-                args.batch_size,
-                shuffle=False,
-                r_min=args.eval_rollouts,
-                r_max=args.eval_rollouts,
-                t_min=args.eval_steps,
-                t_max=args.eval_steps,
-                sampling_seed=args.seed,
-                fixed_sample_seeds=True,
-            )
-            test_loader = DataLoader(
-                test_dataset,
-                batch_sampler=test_sampler,
+            _, test_loader = build_eval_loader(
+                "test",
+                data_root,
+                batch_size=args.batch_size,
                 num_workers=args.num_workers,
-                collate_fn=collate_binary_structural_batch,
-                pin_memory=device.type == "cuda",
+                eval_rollouts=args.eval_rollouts,
+                eval_steps=args.eval_steps,
+                sampling_seed=args.seed,
+                pin_memory=pin_memory,
             )
             started = time.perf_counter()
             test = evaluate_binary_structural_model(
@@ -584,42 +522,21 @@ def main() -> None:
             )
             test_seconds = time.perf_counter() - started
 
-            eval_dir = output_dir / "evaluation"
-            eval_dir.mkdir(parents=True, exist_ok=True)
-            test_summary = {
-                "checkpoint": str(output_dir / "best.pt"),
-                "model_version": MODEL_VERSION,
-                "checkpoint_epoch": best_epoch,
-                "data_root": str(data_root),
-                "split": "test",
-                "eval_rollouts": args.eval_rollouts,
-                "eval_steps": args.eval_steps,
-                "selected_threshold": best_val_threshold,
-                "threshold_source": "checkpoint_validation_selected_threshold",
-                "evaluation_seconds": test_seconds,
-                "overall": test["overall"],
-                "by_dynamics": test["by_dynamics"],
-                "by_graph_family": test["by_graph_family"],
-                "by_num_nodes": test["by_num_nodes"],
-            }
-            write_csv(eval_dir / "per_sample.csv", test["per_sample"])
-            write_json(eval_dir / "summary.json", test_summary)
-            write_json(
-                eval_dir / "config.json",
-                {
-                    "checkpoint": str(output_dir / "best.pt"),
-                    "model_version": MODEL_VERSION,
-                    "checkpoint_epoch": best_epoch,
-                    "data_root": str(data_root),
-                    "split": "test",
-                    "batch_size": args.batch_size,
-                    "num_workers": args.num_workers,
-                    "eval_rollouts": args.eval_rollouts,
-                    "eval_steps": args.eval_steps,
-                    "seed": args.seed,
-                    "validation_selected_threshold": best_val_threshold,
-                    "sample_count": len(test["per_sample"]),
-                },
+            save_evaluation_outputs(
+                output_dir / "evaluation",
+                test,
+                checkpoint_path=best_path,
+                model_version=MODEL_VERSION,
+                checkpoint_epoch=best_epoch,
+                data_root=data_root,
+                split="test",
+                batch_size=args.batch_size,
+                num_workers=args.num_workers,
+                eval_rollouts=args.eval_rollouts,
+                eval_steps=args.eval_steps,
+                sampling_seed=args.seed,
+                selected_threshold=best_val_threshold,
+                eval_seconds=test_seconds,
             )
             if swanlab_module is not None:
                 swanlab_module.log(

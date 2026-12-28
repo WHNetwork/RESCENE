@@ -1,7 +1,8 @@
-"""Unified 15 binary network dynamics simulators shared by small and large datasets."""
+"""Unified 14 binary network dynamics simulators shared by small and large datasets."""
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -13,10 +14,7 @@ from scipy import sparse
 from data_generation.graph_generation import (
     MAX_GRAPH_GENERATION_ATTEMPTS,
     MAX_SEED,
-    extract_largest_connected_component,
-    final_graph_statistics,
     generate_source_adjacency,
-    permute_adjacency,
 )
 
 
@@ -33,14 +31,35 @@ BINARY_DYNAMICS: tuple[str, ...] = (
     "threshold_contagion",
     "aging_voter",
     "anti_voter",
-    "prisoners_dilemma",
     "llna",
     "simple_exclusion",
 )
 
+# Fixed random-stream IDs decoupled from display order (ID 12 intentionally vacant).
+BINARY_DYNAMICS_STREAM_IDS: dict[str, int] = {
+    "threshold": 0,
+    "voter": 1,
+    "sis": 2,
+    "ising": 3,
+    "majority_vote": 4,
+    "kirman": 5,
+    "language": 6,
+    "watts_threshold": 7,
+    "limited_imitation": 8,
+    "threshold_contagion": 9,
+    "aging_voter": 10,
+    "anti_voter": 11,
+    "llna": 13,
+    "simple_exclusion": 14,
+}
+
+# Dynamics with node-level [R, N] parameters that cannot be shared across different N.
+NODE_LEVEL_PARAMETER_DYNAMICS: frozenset[str] = frozenset(
+    {"watts_threshold", "limited_imitation"}
+)
+
 NUM_ROLLOUTS = 500
 NUM_STEPS = 30
-NUM_STATES = NUM_STEPS + 1
 LARGE_INFERENCE_ROLLOUTS = 400
 LARGE_EVALUATION_ROLLOUTS = 100
 
@@ -80,14 +99,17 @@ _LLNA_SURVIVAL_TABLE[1, [2, 4, 6, 8]] = True
 
 @dataclass(frozen=True)
 class GraphTopology:
-    """Precomputed static graph structures reused across all 15 dynamics."""
+    """Precomputed static graph structures reused across all binary dynamics."""
 
     num_nodes: int
     num_edges: int
     degrees: np.ndarray
     degrees_f64: np.ndarray
+    inv_degrees: np.ndarray
     mean_degree: float
     second_degree_moment: float
+    degree_variance: float
+    edge_density: float
     max_degree: int
     adj_csr: sparse.csr_matrix
     adj_f64: np.ndarray | None
@@ -99,11 +121,9 @@ class GraphTopology:
     @classmethod
     def from_adjacency(cls, adjacency: np.ndarray) -> "GraphTopology":
         adj = np.asarray(adjacency, dtype=np.uint8)
-        if adj.ndim != 2 or adj.shape[0] != adj.shape[1]:
-            raise ValueError(f"adjacency must be a square 2D array, got {adj.shape}")
+        if adj.ndim != 2 or adj.shape[0] != adj.shape[1] or adj.shape[0] < 2:
+            raise ValueError(f"adjacency must be a square 2D array with N >= 2, got {adj.shape}")
         num_nodes = int(adj.shape[0])
-        if num_nodes < 2:
-            raise ValueError("graph must contain at least 2 nodes")
         degrees = adj.sum(axis=1, dtype=np.int32)
         if np.any(degrees <= 0):
             raise ValueError("graph topology must not contain isolated nodes")
@@ -113,38 +133,29 @@ class GraphTopology:
         edges_u, edges_v = np.nonzero(np.triu(adj, k=1))
         edges_u = edges_u.astype(np.int32, copy=False)
         edges_v = edges_v.astype(np.int32, copy=False)
-        if edges_u.size == 0:
-            raise ValueError("graph topology must contain at least one edge")
+        num_edges = int(edges_u.size)
 
-        adj_f64 = (
-            adj.astype(np.float64)
-            if num_nodes <= DENSE_MATMUL_MAX_NODES
-            else None
-        )
         return cls(
             num_nodes=num_nodes,
-            num_edges=int(edges_u.size),
+            num_edges=num_edges,
             degrees=degrees,
             degrees_f64=degrees_f64,
-            mean_degree=float(np.mean(degrees_f64)),
+            inv_degrees=1.0 / degrees_f64[None, :],
+            mean_degree=float(2.0 * num_edges / num_nodes),
             second_degree_moment=float(np.mean(degrees_f64 ** 2)),
+            degree_variance=float(np.var(degrees_f64)),
+            edge_density=float(2.0 * num_edges / (num_nodes * (num_nodes - 1))),
             max_degree=int(np.max(degrees)),
             adj_csr=adj_csr,
-            adj_f64=adj_f64,
-            neighbor_indptr=adj_csr.indptr.astype(np.int32, copy=True),
-            neighbor_indices=adj_csr.indices.astype(np.int32, copy=True),
+            adj_f64=adj.astype(np.float64) if num_nodes <= DENSE_MATMUL_MAX_NODES else None,
+            neighbor_indptr=adj_csr.indptr.astype(np.int32, copy=False),
+            neighbor_indices=adj_csr.indices.astype(np.int32, copy=False),
             edges_u=edges_u,
             edges_v=edges_v,
         )
 
     def active_neighbors(self, state: np.ndarray) -> np.ndarray:
-        """Compute active neighbor counts m_i = sum_j A_ij x_j in exact int32.
-
-        Args:
-            state: Binary array of shape [B, N] (uint8 or numeric 0/1).
-        Returns:
-            int32 array of shape [B, N], avoiding uint8 overflow for large graphs.
-        """
+        """Compute active neighbor counts m_i = sum_j A_ij x_j in exact int32."""
         if self.adj_f64 is not None:
             return np.rint(state.astype(np.float64) @ self.adj_f64).astype(np.int32)
         return self.adj_csr.dot(state.astype(np.int32).T).T
@@ -168,18 +179,32 @@ def sample_initial_states(
     return states
 
 
+def _iter_rollout_chunks(
+    states: np.ndarray,
+    chunk_size: int,
+    init_rng: np.random.Generator,
+) -> Iterator[tuple[int, int, np.ndarray]]:
+    """Sample chunk initial states, write t=0 into states, and yield (start, end, state)."""
+    num_rollouts, _, num_nodes = states.shape
+    for start in range(0, num_rollouts, chunk_size):
+        end = min(start + chunk_size, num_rollouts)
+        state = sample_initial_states(end - start, num_nodes, init_rng)
+        states[start:end, 0] = state
+        yield start, end, state
+
+
 def _allocate_condition_ids(
     num_rollouts: int,
     num_conditions: int,
     rng: np.random.Generator,
 ) -> np.ndarray:
-    """Distribute rollouts evenly across conditions and return unshuffled condition IDs."""
+    """Distribute rollouts evenly across conditions and return shuffled condition IDs."""
     base, remainder = divmod(num_rollouts, num_conditions)
     counts = np.full(num_conditions, base, dtype=np.int64)
     if remainder > 0:
-        extra = rng.choice(num_conditions, size=remainder, replace=False)
-        counts[extra] += 1
-    return np.repeat(np.arange(num_conditions, dtype=np.int32), counts)
+        counts[rng.choice(num_conditions, size=remainder, replace=False)] += 1
+    condition_ids = np.repeat(np.arange(num_conditions, dtype=np.int32), counts)
+    return condition_ids[rng.permutation(num_rollouts)]
 
 
 def _default_chunk_size(num_nodes: int, num_rollouts: int) -> int:
@@ -191,53 +216,38 @@ def _default_chunk_size(num_nodes: int, num_rollouts: int) -> int:
 def _simulate_threshold(
     topology: GraphTopology,
     param_rng: np.random.Generator,
-    traj_rng: np.random.Generator,
+    init_rng: np.random.Generator,
+    evol_rng: np.random.Generator,
     num_rollouts: int,
     num_steps: int,
     chunk_size: int,
 ) -> tuple[np.ndarray, dict[str, Any], dict[str, np.ndarray]]:
     """01. Reversible Threshold model (3 global thresholds in [0.3, 0.7])."""
-    theta_values = param_rng.uniform(
-        THRESHOLD_MIN,
-        THRESHOLD_MAX,
-        size=THRESHOLD_CONDITIONS,
-    ).astype(np.float64)
-    condition_ids = _allocate_condition_ids(num_rollouts, THRESHOLD_CONDITIONS, traj_rng)
-    perm = traj_rng.permutation(num_rollouts)
-    condition_ids = condition_ids[perm]
+    del evol_rng
+    theta_values = param_rng.uniform(THRESHOLD_MIN, THRESHOLD_MAX, size=THRESHOLD_CONDITIONS)
+    condition_ids = _allocate_condition_ids(num_rollouts, THRESHOLD_CONDITIONS, param_rng)
     rollout_thetas = theta_values[condition_ids]
 
     states = np.empty((num_rollouts, num_steps + 1, topology.num_nodes), dtype=np.uint8)
-    inv_degrees = 1.0 / topology.degrees_f64[None, :]
-    for start in range(0, num_rollouts, chunk_size):
-        end = min(start + chunk_size, num_rollouts)
-        state = sample_initial_states(end - start, topology.num_nodes, traj_rng)
-        states[start:end, 0] = state
+    for start, end, state in _iter_rollout_chunks(states, chunk_size, init_rng):
         theta_col = rollout_thetas[start:end, None]
         for t in range(num_steps):
-            m = topology.active_neighbors(state)
-            r = m * inv_degrees
+            r = topology.active_neighbors(state) * topology.inv_degrees
             equal_mask = np.isclose(r, theta_col)
-            above_mask = (r > theta_col) & ~equal_mask
-            below_mask = (r < theta_col) & ~equal_mask
-            next_state = state.copy()
-            next_state[above_mask] = 1
-            next_state[below_mask] = 0
-            state = next_state
+            state = np.where(equal_mask, state, (r > theta_col).astype(np.uint8))
             states[start:end, t + 1] = state
 
-    summary = {"threshold_values": theta_values.tolist()}
-    arrays = {
+    return states, {}, {
         "threshold_values": theta_values,
         "threshold_condition_ids": condition_ids,
     }
-    return states, summary, arrays
 
 
 def _simulate_voter(
     topology: GraphTopology,
     param_rng: np.random.Generator,
-    traj_rng: np.random.Generator,
+    init_rng: np.random.Generator,
+    evol_rng: np.random.Generator,
     num_rollouts: int,
     num_steps: int,
     chunk_size: int,
@@ -245,15 +255,10 @@ def _simulate_voter(
     """02. Synchronous Voter model: P(x_i(t+1) = 1) = m_i / k_i."""
     del param_rng
     states = np.empty((num_rollouts, num_steps + 1, topology.num_nodes), dtype=np.uint8)
-    inv_degrees = 1.0 / topology.degrees_f64[None, :]
-    for start in range(0, num_rollouts, chunk_size):
-        end = min(start + chunk_size, num_rollouts)
-        batch = end - start
-        state = sample_initial_states(batch, topology.num_nodes, traj_rng)
-        states[start:end, 0] = state
+    for start, end, state in _iter_rollout_chunks(states, chunk_size, init_rng):
         for t in range(num_steps):
-            r = topology.active_neighbors(state) * inv_degrees
-            state = (traj_rng.random((batch, topology.num_nodes)) < r).astype(np.uint8)
+            r = topology.active_neighbors(state) * topology.inv_degrees
+            state = (evol_rng.random(state.shape) < r).astype(np.uint8)
             states[start:end, t + 1] = state
     return states, {}, {}
 
@@ -261,53 +266,43 @@ def _simulate_voter(
 def _simulate_sis(
     topology: GraphTopology,
     param_rng: np.random.Generator,
-    traj_rng: np.random.Generator,
+    init_rng: np.random.Generator,
+    evol_rng: np.random.Generator,
     num_rollouts: int,
     num_steps: int,
     chunk_size: int,
 ) -> tuple[np.ndarray, dict[str, Any], dict[str, np.ndarray]]:
     """03. Synchronous SIS model (mu=0.5, 3 normalized + 3 independent betas)."""
-    del param_rng
     beta_c = (
         SIS_RECOVERY_PROBABILITY
         * topology.mean_degree
         / topology.second_degree_moment
     )
-    betas = np.asarray(
-        (
-            *(rho * beta_c for rho in SIS_NORMALIZED_RHOS),
-            *SIS_INDEPENDENT_BETAS,
+    betas = np.clip(
+        np.asarray(
+            (*(rho * beta_c for rho in SIS_NORMALIZED_RHOS), *SIS_INDEPENDENT_BETAS),
+            dtype=np.float64,
         ),
-        dtype=np.float64,
+        0.0,
+        1.0,
     )
-    betas = np.clip(betas, 0.0, 1.0)
-    condition_ids = _allocate_condition_ids(num_rollouts, SIS_CONDITIONS, traj_rng)
-    perm = traj_rng.permutation(num_rollouts)
-    condition_ids = condition_ids[perm]
+    condition_ids = _allocate_condition_ids(num_rollouts, SIS_CONDITIONS, param_rng)
     rollout_betas = betas[condition_ids]
 
     states = np.empty((num_rollouts, num_steps + 1, topology.num_nodes), dtype=np.uint8)
-    stay_infected_prob = 1.0 - SIS_RECOVERY_PROBABILITY
-    for start in range(0, num_rollouts, chunk_size):
-        end = min(start + chunk_size, num_rollouts)
-        batch = end - start
-        state = sample_initial_states(batch, topology.num_nodes, traj_rng)
-        states[start:end, 0] = state
+    stay_infected = 1.0 - SIS_RECOVERY_PROBABILITY
+    for start, end, state in _iter_rollout_chunks(states, chunk_size, init_rng):
         one_minus_beta = (1.0 - rollout_betas[start:end])[:, None]
         for t in range(num_steps):
             m = topology.active_neighbors(state)
             # F_i = 1 - (1 - beta)^m_i for x_i=0; G_i = mu (stay 1 with 1 - mu) for x_i=1.
-            p_infect = 1.0 - np.power(one_minus_beta, m)
-            p_one = np.where(state == 0, p_infect, stay_infected_prob)
-            state = (traj_rng.random((batch, topology.num_nodes)) < p_one).astype(
-                np.uint8
-            )
+            p_one = np.where(state == 0, 1.0 - np.power(one_minus_beta, m), stay_infected)
+            state = (evol_rng.random(state.shape) < p_one).astype(np.uint8)
             states[start:end, t + 1] = state
 
     summary = {
         "sis_recovery_probability": SIS_RECOVERY_PROBABILITY,
         "sis_beta_c": float(beta_c),
-        "sis_infection_probabilities": betas.tolist(),
     }
     arrays = {
         "sis_infection_probabilities": betas,
@@ -319,7 +314,8 @@ def _simulate_sis(
 def _simulate_ising(
     topology: GraphTopology,
     param_rng: np.random.Generator,
-    traj_rng: np.random.Generator,
+    init_rng: np.random.Generator,
+    evol_rng: np.random.Generator,
     num_rollouts: int,
     num_steps: int,
     chunk_size: int,
@@ -342,73 +338,55 @@ def _simulate_ising(
         ISING_TEMPERATURE_MIN,
         ISING_TEMPERATURE_MAX,
         size=ISING_CONDITIONS,
-    ).astype(np.float64)
+    )
     external_fields = param_rng.uniform(
         ISING_EXTERNAL_FIELD_MIN,
         ISING_EXTERNAL_FIELD_MAX,
         size=ISING_CONDITIONS,
-    ).astype(np.float64)
+    )
 
-    condition_ids = _allocate_condition_ids(num_rollouts, ISING_CONDITIONS, traj_rng)
-    perm = traj_rng.permutation(num_rollouts)
-    condition_ids = condition_ids[perm]
+    condition_ids = _allocate_condition_ids(num_rollouts, ISING_CONDITIONS, param_rng)
     rollout_j = couplings[condition_ids]
-    rollout_temp = temperatures[condition_ids]
+    rollout_inv_temp = 2.0 / temperatures[condition_ids]
     rollout_h = external_fields[condition_ids]
 
     states = np.empty((num_rollouts, num_steps + 1, topology.num_nodes), dtype=np.uint8)
     degrees_row = topology.degrees_f64[None, :]
-    for start in range(0, num_rollouts, chunk_size):
-        end = min(start + chunk_size, num_rollouts)
-        batch = end - start
-        state = sample_initial_states(batch, topology.num_nodes, traj_rng)
-        states[start:end, 0] = state
+    for start, end, state in _iter_rollout_chunks(states, chunk_size, init_rng):
         j_col = rollout_j[start:end, None]
-        inv_temp_col = (2.0 / rollout_temp[start:end])[:, None]
+        inv_temp_col = rollout_inv_temp[start:end, None]
         h_col = rollout_h[start:end, None]
         for t in range(num_steps):
             m = topology.active_neighbors(state)
             # sum_j A_ij (2 x_j - 1) = 2 * m_i - k_i.
-            local_field = j_col * (2.0 * m - degrees_row) + h_col
-            logits = np.clip(inv_temp_col * local_field, -60.0, 60.0)
+            logits = np.clip(inv_temp_col * (j_col * (2.0 * m - degrees_row) + h_col), -60.0, 60.0)
             p_one = 1.0 / (1.0 + np.exp(-logits))
-            state = (traj_rng.random((batch, topology.num_nodes)) < p_one).astype(
-                np.uint8
-            )
+            state = (evol_rng.random(state.shape) < p_one).astype(np.uint8)
             states[start:end, t + 1] = state
 
-    summary = {
-        "ising_coupling_strengths": couplings.tolist(),
-        "ising_temperatures": temperatures.tolist(),
-        "ising_external_fields": external_fields.tolist(),
-    }
-    arrays = {
+    return states, {}, {
         "ising_interaction_scales": interaction_scales,
         "ising_coupling_strengths": couplings,
         "ising_temperatures": temperatures,
         "ising_external_fields": external_fields,
         "ising_condition_ids": condition_ids,
     }
-    return states, summary, arrays
 
 
 def _simulate_majority_vote(
     topology: GraphTopology,
     param_rng: np.random.Generator,
-    traj_rng: np.random.Generator,
+    init_rng: np.random.Generator,
+    evol_rng: np.random.Generator,
     num_rollouts: int,
     num_steps: int,
     chunk_size: int,
 ) -> tuple[np.ndarray, dict[str, Any], dict[str, np.ndarray]]:
     """05. Majority-vote model with per-rollout noise Q ~ Uniform(0.01, 0.30)."""
-    q_values = param_rng.uniform(0.01, 0.30, size=num_rollouts).astype(np.float64)
+    q_values = param_rng.uniform(0.01, 0.30, size=num_rollouts)
     states = np.empty((num_rollouts, num_steps + 1, topology.num_nodes), dtype=np.uint8)
     degrees_row = topology.degrees[None, :]
-    for start in range(0, num_rollouts, chunk_size):
-        end = min(start + chunk_size, num_rollouts)
-        batch = end - start
-        state = sample_initial_states(batch, topology.num_nodes, traj_rng)
-        states[start:end, 0] = state
+    for start, end, state in _iter_rollout_chunks(states, chunk_size, init_rng):
         q_col = q_values[start:end, None]
         one_minus_q_col = 1.0 - q_col
         for t in range(num_steps):
@@ -418,9 +396,7 @@ def _simulate_majority_vote(
                 one_minus_q_col,
                 np.where(two_m < degrees_row, q_col, 0.5),
             )
-            state = (traj_rng.random((batch, topology.num_nodes)) < p_one).astype(
-                np.uint8
-            )
+            state = (evol_rng.random(state.shape) < p_one).astype(np.uint8)
             states[start:end, t + 1] = state
 
     return states, {}, {"majority_vote_q": q_values.astype(np.float32)}
@@ -429,24 +405,21 @@ def _simulate_majority_vote(
 def _simulate_kirman(
     topology: GraphTopology,
     param_rng: np.random.Generator,
-    traj_rng: np.random.Generator,
+    init_rng: np.random.Generator,
+    evol_rng: np.random.Generator,
     num_rollouts: int,
     num_steps: int,
     chunk_size: int,
 ) -> tuple[np.ndarray, dict[str, Any], dict[str, np.ndarray]]:
     """06. Kirman model: F = c1 + d * m_i, G = c2 + d * (k_i - m_i)."""
-    c1 = param_rng.uniform(0.01, 0.10, size=num_rollouts).astype(np.float64)
-    c2 = param_rng.uniform(0.01, 0.10, size=num_rollouts).astype(np.float64)
-    d_scale = param_rng.uniform(0.2, 0.8, size=num_rollouts).astype(np.float64)
+    c1 = param_rng.uniform(0.01, 0.10, size=num_rollouts)
+    c2 = param_rng.uniform(0.01, 0.10, size=num_rollouts)
+    d_scale = param_rng.uniform(0.2, 0.8, size=num_rollouts)
     d = d_scale / float(topology.max_degree)
 
     states = np.empty((num_rollouts, num_steps + 1, topology.num_nodes), dtype=np.uint8)
     degrees_row = topology.degrees_f64[None, :]
-    for start in range(0, num_rollouts, chunk_size):
-        end = min(start + chunk_size, num_rollouts)
-        batch = end - start
-        state = sample_initial_states(batch, topology.num_nodes, traj_rng)
-        states[start:end, 0] = state
+    for start, end, state in _iter_rollout_chunks(states, chunk_size, init_rng):
         c1_col = c1[start:end, None]
         c2_col = c2[start:end, None]
         d_col = d[start:end, None]
@@ -455,85 +428,66 @@ def _simulate_kirman(
             f_prob = np.clip(c1_col + d_col * m, 0.0, 1.0)
             g_prob = np.clip(c2_col + d_col * (degrees_row - m), 0.0, 1.0)
             p_one = np.where(state == 0, f_prob, 1.0 - g_prob)
-            state = (traj_rng.random((batch, topology.num_nodes)) < p_one).astype(
-                np.uint8
-            )
+            state = (evol_rng.random(state.shape) < p_one).astype(np.uint8)
             states[start:end, t + 1] = state
 
-    arrays = {
+    return states, {}, {
         "kirman_c1": c1.astype(np.float32),
         "kirman_c2": c2.astype(np.float32),
         "kirman_d_scale": d_scale.astype(np.float32),
         "kirman_d": d.astype(np.float32),
     }
-    return states, {}, arrays
 
 
 def _simulate_language(
     topology: GraphTopology,
     param_rng: np.random.Generator,
-    traj_rng: np.random.Generator,
+    init_rng: np.random.Generator,
+    evol_rng: np.random.Generator,
     num_rollouts: int,
     num_steps: int,
     chunk_size: int,
 ) -> tuple[np.ndarray, dict[str, Any], dict[str, np.ndarray]]:
     """07. Language competition model: F = S * r^alpha, G = (1-S) * (1-r)^alpha."""
-    s_values = param_rng.uniform(0.2, 0.8, size=num_rollouts).astype(np.float64)
-    alpha_values = param_rng.uniform(0.5, 2.0, size=num_rollouts).astype(np.float64)
+    s_values = param_rng.uniform(0.2, 0.8, size=num_rollouts)
+    alpha_values = param_rng.uniform(0.5, 2.0, size=num_rollouts)
 
     states = np.empty((num_rollouts, num_steps + 1, topology.num_nodes), dtype=np.uint8)
-    inv_degrees = 1.0 / topology.degrees_f64[None, :]
-    for start in range(0, num_rollouts, chunk_size):
-        end = min(start + chunk_size, num_rollouts)
-        batch = end - start
-        state = sample_initial_states(batch, topology.num_nodes, traj_rng)
-        states[start:end, 0] = state
+    for start, end, state in _iter_rollout_chunks(states, chunk_size, init_rng):
         s_col = s_values[start:end, None]
         one_minus_s_col = 1.0 - s_col
         alpha_col = alpha_values[start:end, None]
         for t in range(num_steps):
-            r = np.clip(topology.active_neighbors(state) * inv_degrees, 0.0, 1.0)
+            r = np.clip(topology.active_neighbors(state) * topology.inv_degrees, 0.0, 1.0)
             f_prob = s_col * np.power(r, alpha_col)
             g_prob = one_minus_s_col * np.power(np.clip(1.0 - r, 0.0, 1.0), alpha_col)
             p_one = np.where(state == 0, f_prob, 1.0 - g_prob)
-            state = (traj_rng.random((batch, topology.num_nodes)) < p_one).astype(
-                np.uint8
-            )
+            state = (evol_rng.random(state.shape) < p_one).astype(np.uint8)
             states[start:end, t + 1] = state
 
-    arrays = {
+    return states, {}, {
         "language_s": s_values.astype(np.float32),
         "language_alpha": alpha_values.astype(np.float32),
     }
-    return states, {}, arrays
 
 
 def _simulate_watts_threshold(
     topology: GraphTopology,
     param_rng: np.random.Generator,
-    traj_rng: np.random.Generator,
+    init_rng: np.random.Generator,
+    evol_rng: np.random.Generator,
     num_rollouts: int,
     num_steps: int,
     chunk_size: int,
 ) -> tuple[np.ndarray, dict[str, Any], dict[str, np.ndarray]]:
     """08. Watts irreversible threshold model with node-level theta_i ~ Uniform(0.1, 0.6)."""
-    del param_rng
-    # Node-level thresholds depend on N, so they are drawn from the graph-specific stream.
-    thetas = traj_rng.uniform(
-        0.1,
-        0.6,
-        size=(num_rollouts, topology.num_nodes),
-    ).astype(np.float64)
-
+    del evol_rng
+    thetas = param_rng.uniform(0.1, 0.6, size=(num_rollouts, topology.num_nodes))
     states = np.empty((num_rollouts, num_steps + 1, topology.num_nodes), dtype=np.uint8)
-    inv_degrees = 1.0 / topology.degrees_f64[None, :]
-    for start in range(0, num_rollouts, chunk_size):
-        end = min(start + chunk_size, num_rollouts)
-        state = sample_initial_states(end - start, topology.num_nodes, traj_rng)
-        states[start:end, 0] = state
+    for start, end, state in _iter_rollout_chunks(states, chunk_size, init_rng):
         theta_chunk = thetas[start:end]
         for t in range(num_steps):
-            r = topology.active_neighbors(state) * inv_degrees
+            r = topology.active_neighbors(state) * topology.inv_degrees
             state = ((state == 1) | (r > theta_chunk)).astype(np.uint8)
             states[start:end, t + 1] = state
 
@@ -543,111 +497,86 @@ def _simulate_watts_threshold(
 def _simulate_limited_imitation(
     topology: GraphTopology,
     param_rng: np.random.Generator,
-    traj_rng: np.random.Generator,
+    init_rng: np.random.Generator,
+    evol_rng: np.random.Generator,
     num_rollouts: int,
     num_steps: int,
     chunk_size: int,
 ) -> tuple[np.ndarray, dict[str, Any], dict[str, np.ndarray]]:
     """09. Deterministic Limited Imitation: x_i(t+1) = 1 iff lower_i <= r_i <= upper_i."""
-    del param_rng
-    lower = traj_rng.uniform(
-        0.0,
-        0.5,
-        size=(num_rollouts, topology.num_nodes),
-    ).astype(np.float64)
-    upper = traj_rng.uniform(
-        0.5,
-        1.0,
-        size=(num_rollouts, topology.num_nodes),
-    ).astype(np.float64)
+    del evol_rng
+    lower = param_rng.uniform(0.0, 0.5, size=(num_rollouts, topology.num_nodes))
+    upper = param_rng.uniform(0.5, 1.0, size=(num_rollouts, topology.num_nodes))
 
     states = np.empty((num_rollouts, num_steps + 1, topology.num_nodes), dtype=np.uint8)
-    inv_degrees = 1.0 / topology.degrees_f64[None, :]
-    for start in range(0, num_rollouts, chunk_size):
-        end = min(start + chunk_size, num_rollouts)
-        state = sample_initial_states(end - start, topology.num_nodes, traj_rng)
-        states[start:end, 0] = state
+    for start, end, state in _iter_rollout_chunks(states, chunk_size, init_rng):
         lower_chunk = lower[start:end]
         upper_chunk = upper[start:end]
         for t in range(num_steps):
-            r = topology.active_neighbors(state) * inv_degrees
+            r = topology.active_neighbors(state) * topology.inv_degrees
             state = ((r >= lower_chunk) & (r <= upper_chunk)).astype(np.uint8)
             states[start:end, t + 1] = state
 
-    arrays = {
+    return states, {}, {
         "limited_imitation_lower": lower.astype(np.float32),
         "limited_imitation_upper": upper.astype(np.float32),
     }
-    return states, {}, arrays
 
 
 def _simulate_threshold_contagion(
     topology: GraphTopology,
     param_rng: np.random.Generator,
-    traj_rng: np.random.Generator,
+    init_rng: np.random.Generator,
+    evol_rng: np.random.Generator,
     num_rollouts: int,
     num_steps: int,
     chunk_size: int,
 ) -> tuple[np.ndarray, dict[str, Any], dict[str, np.ndarray]]:
     """10. Threshold Contagion: F = beta * I(m_i >= tau), G = gamma, tau in {2, 3}."""
     tau = param_rng.integers(2, 4, size=num_rollouts, dtype=np.int32)
-    beta = param_rng.uniform(0.3, 1.0, size=num_rollouts).astype(np.float64)
-    gamma = param_rng.uniform(0.05, 0.5, size=num_rollouts).astype(np.float64)
+    beta = param_rng.uniform(0.3, 1.0, size=num_rollouts)
+    gamma = param_rng.uniform(0.05, 0.5, size=num_rollouts)
 
     states = np.empty((num_rollouts, num_steps + 1, topology.num_nodes), dtype=np.uint8)
-    for start in range(0, num_rollouts, chunk_size):
-        end = min(start + chunk_size, num_rollouts)
-        batch = end - start
-        state = sample_initial_states(batch, topology.num_nodes, traj_rng)
-        states[start:end, 0] = state
+    for start, end, state in _iter_rollout_chunks(states, chunk_size, init_rng):
         tau_col = tau[start:end, None]
         beta_col = beta[start:end, None]
         stay_active_col = (1.0 - gamma[start:end])[:, None]
         for t in range(num_steps):
             m = topology.active_neighbors(state)
-            f_prob = np.where(m >= tau_col, beta_col, 0.0)
-            p_one = np.where(state == 0, f_prob, stay_active_col)
-            state = (traj_rng.random((batch, topology.num_nodes)) < p_one).astype(
-                np.uint8
-            )
+            p_one = np.where(state == 0, np.where(m >= tau_col, beta_col, 0.0), stay_active_col)
+            state = (evol_rng.random(state.shape) < p_one).astype(np.uint8)
             states[start:end, t + 1] = state
 
-    arrays = {
+    return states, {}, {
         "threshold_contagion_tau": tau,
         "threshold_contagion_beta": beta.astype(np.float32),
         "threshold_contagion_gamma": gamma.astype(np.float32),
     }
-    return states, {}, arrays
 
 
 def _simulate_aging_voter(
     topology: GraphTopology,
     param_rng: np.random.Generator,
-    traj_rng: np.random.Generator,
+    init_rng: np.random.Generator,
+    evol_rng: np.random.Generator,
     num_rollouts: int,
     num_steps: int,
     chunk_size: int,
 ) -> tuple[np.ndarray, dict[str, Any], dict[str, np.ndarray]]:
     """11. Aging Voter model with internal node age tau_i(0) = 1 + b, p_attempt = b / tau_i."""
-    b_values = param_rng.uniform(1.0, 5.0, size=num_rollouts).astype(np.float64)
-
+    b_values = param_rng.uniform(1.0, 5.0, size=num_rollouts)
     states = np.empty((num_rollouts, num_steps + 1, topology.num_nodes), dtype=np.uint8)
-    inv_degrees = 1.0 / topology.degrees_f64[None, :]
-    for start in range(0, num_rollouts, chunk_size):
-        end = min(start + chunk_size, num_rollouts)
-        batch = end - start
-        state = sample_initial_states(batch, topology.num_nodes, traj_rng)
-        states[start:end, 0] = state
+    for start, end, state in _iter_rollout_chunks(states, chunk_size, init_rng):
         b_col = b_values[start:end, None]
         reset_age = 1.0 + b_col
-        age = np.broadcast_to(reset_age, (batch, topology.num_nodes)).copy()
+        age = np.broadcast_to(reset_age, state.shape).copy()
         for t in range(num_steps):
-            attempt = traj_rng.random((batch, topology.num_nodes)) < (b_col / age)
-            r = topology.active_neighbors(state) * inv_degrees
-            copied = (traj_rng.random((batch, topology.num_nodes)) < r).astype(np.uint8)
+            attempt = evol_rng.random(state.shape) < (b_col / age)
+            r = topology.active_neighbors(state) * topology.inv_degrees
+            copied = (evol_rng.random(state.shape) < r).astype(np.uint8)
             next_state = np.where(attempt, copied, state)
-            changed = next_state != state
-            age = np.where(changed, reset_age, age + 1.0)
+            age = np.where(next_state != state, reset_age, age + 1.0)
             state = next_state
             states[start:end, t + 1] = state
 
@@ -657,7 +586,8 @@ def _simulate_aging_voter(
 def _simulate_anti_voter(
     topology: GraphTopology,
     param_rng: np.random.Generator,
-    traj_rng: np.random.Generator,
+    init_rng: np.random.Generator,
+    evol_rng: np.random.Generator,
     num_rollouts: int,
     num_steps: int,
     chunk_size: int,
@@ -666,86 +596,34 @@ def _simulate_anti_voter(
     del param_rng
     num_nodes = topology.num_nodes
     states = np.empty((num_rollouts, num_steps + 1, num_nodes), dtype=np.uint8)
-    for start in range(0, num_rollouts, chunk_size):
-        end = min(start + chunk_size, num_rollouts)
+    for start, end, state in _iter_rollout_chunks(states, chunk_size, init_rng):
         batch = end - start
-        state = sample_initial_states(batch, num_nodes, traj_rng)
-        states[start:end, 0] = state
         batch_idx = np.arange(batch, dtype=np.int32)
         for t in range(num_steps):
-            # Pre-sample independent (i, neighbor j) draws; apply sequentially within each rollout.
-            nodes_i = traj_rng.integers(0, num_nodes, size=(num_nodes, batch), dtype=np.int32)
-            deg_i = topology.degrees[nodes_i]
-            offsets = traj_rng.integers(0, deg_i, dtype=np.int32)
-            nodes_j = topology.neighbor_indices[
-                topology.neighbor_indptr[nodes_i] + offsets
-            ]
+            nodes_i = evol_rng.integers(0, num_nodes, size=(num_nodes, batch), dtype=np.int32)
+            offsets = evol_rng.integers(0, topology.degrees[nodes_i], dtype=np.int32)
+            nodes_j = topology.neighbor_indices[topology.neighbor_indptr[nodes_i] + offsets]
             for micro in range(num_nodes):
                 state[batch_idx, nodes_i[micro]] = 1 - state[batch_idx, nodes_j[micro]]
             states[start:end, t + 1] = state
     return states, {}, {}
 
 
-def _simulate_prisoners_dilemma(
-    topology: GraphTopology,
-    param_rng: np.random.Generator,
-    traj_rng: np.random.Generator,
-    num_rollouts: int,
-    num_steps: int,
-    chunk_size: int,
-) -> tuple[np.ndarray, dict[str, Any], dict[str, np.ndarray]]:
-    """13. Synchronous Network Prisoner's Dilemma: P_C = m_i, P_D = b * m_i, kappa = 0.1."""
-    b_values = param_rng.uniform(1.05, 1.95, size=num_rollouts).astype(np.float64)
-    inv_kappa = 10.0  # 1 / 0.1
-
-    states = np.empty((num_rollouts, num_steps + 1, topology.num_nodes), dtype=np.uint8)
-    row_starts = topology.neighbor_indptr[:-1][None, :]
-    for start in range(0, num_rollouts, chunk_size):
-        end = min(start + chunk_size, num_rollouts)
-        batch = end - start
-        state = sample_initial_states(batch, topology.num_nodes, traj_rng)
-        states[start:end, 0] = state
-        b_col = b_values[start:end, None]
-        batch_rows = np.arange(batch, dtype=np.int32)[:, None]
-        for t in range(num_steps):
-            m = topology.active_neighbors(state).astype(np.float64)
-            payoff = np.where(state == 1, m, b_col * m)
-            offsets = traj_rng.integers(
-                0,
-                topology.degrees,
-                size=(batch, topology.num_nodes),
-                dtype=np.int32,
-            )
-            chosen_j = topology.neighbor_indices[row_starts + offsets]
-            neighbor_payoff = payoff[batch_rows, chosen_j]
-            neighbor_state = state[batch_rows, chosen_j]
-            logits = np.clip((neighbor_payoff - payoff) * inv_kappa, -60.0, 60.0)
-            p_adopt = 1.0 / (1.0 + np.exp(-logits))
-            adopt = traj_rng.random((batch, topology.num_nodes)) < p_adopt
-            state = np.where(adopt, neighbor_state, state)
-            states[start:end, t + 1] = state
-
-    return states, {"prisoners_dilemma_kappa": 0.1}, {
-        "prisoners_dilemma_b": b_values.astype(np.float32),
-    }
-
-
 def _simulate_llna(
     topology: GraphTopology,
     param_rng: np.random.Generator,
-    traj_rng: np.random.Generator,
+    init_rng: np.random.Generator,
+    evol_rng: np.random.Generator,
     num_rollouts: int,
     num_steps: int,
     chunk_size: int,
 ) -> tuple[np.ndarray, dict[str, Any], dict[str, np.ndarray]]:
-    """14. Life-Like Network Automata (B2478/S25 and B1357/S2468)."""
+    """13. Life-Like Network Automata (B2478/S25 and B1357/S2468)."""
+    del evol_rng
     rule_ids = param_rng.integers(0, len(LLNA_RULES), size=num_rollouts, dtype=np.int32)
     states = np.empty((num_rollouts, num_steps + 1, topology.num_nodes), dtype=np.uint8)
     degrees_row = topology.degrees[None, :]
-    for start in range(0, num_rollouts, chunk_size):
-        end = min(start + chunk_size, num_rollouts)
-        state = sample_initial_states(end - start, topology.num_nodes, traj_rng)
-        states[start:end, 0] = state
+    for start, end, state in _iter_rollout_chunks(states, chunk_size, init_rng):
         rule_col = rule_ids[start:end, None]
         for t in range(num_steps):
             m = topology.active_neighbors(state)
@@ -764,29 +642,27 @@ def _simulate_llna(
 def _simulate_simple_exclusion(
     topology: GraphTopology,
     param_rng: np.random.Generator,
-    traj_rng: np.random.Generator,
+    init_rng: np.random.Generator,
+    evol_rng: np.random.Generator,
     num_rollouts: int,
     num_steps: int,
     chunk_size: int,
 ) -> tuple[np.ndarray, dict[str, Any], dict[str, np.ndarray]]:
-    """15. Asynchronous Simple Exclusion Process: N edge swap attempts per step."""
+    """14. Asynchronous Simple Exclusion Process: N edge swap attempts per step."""
     del param_rng
     num_nodes = topology.num_nodes
     states = np.empty((num_rollouts, num_steps + 1, num_nodes), dtype=np.uint8)
-    for start in range(0, num_rollouts, chunk_size):
-        end = min(start + chunk_size, num_rollouts)
+    for start, end, state in _iter_rollout_chunks(states, chunk_size, init_rng):
         batch = end - start
-        state = sample_initial_states(batch, num_nodes, traj_rng)
-        states[start:end, 0] = state
         batch_idx = np.arange(batch, dtype=np.int32)
         for t in range(num_steps):
-            edge_idx = traj_rng.integers(
+            edge_idx = evol_rng.integers(
                 0,
                 topology.num_edges,
                 size=(num_nodes, batch),
                 dtype=np.int32,
             )
-            do_swap = traj_rng.random((num_nodes, batch)) < 0.5
+            do_swap = evol_rng.random((num_nodes, batch)) < 0.5
             u_all = topology.edges_u[edge_idx]
             v_all = topology.edges_v[edge_idx]
             for micro in range(num_nodes):
@@ -814,7 +690,6 @@ _SIMULATORS = {
     "threshold_contagion": _simulate_threshold_contagion,
     "aging_voter": _simulate_aging_voter,
     "anti_voter": _simulate_anti_voter,
-    "prisoners_dilemma": _simulate_prisoners_dilemma,
     "llna": _simulate_llna,
     "simple_exclusion": _simulate_simple_exclusion,
 }
@@ -825,36 +700,42 @@ def simulate_binary_dynamics(
     topology: GraphTopology,
     *,
     param_rng: np.random.Generator,
-    traj_rng: np.random.Generator,
+    init_rng: np.random.Generator,
+    evol_rng: np.random.Generator,
     num_rollouts: int = NUM_ROLLOUTS,
     num_steps: int = NUM_STEPS,
     rollout_chunk_size: int | None = None,
 ) -> tuple[np.ndarray, dict[str, Any], dict[str, np.ndarray]]:
     """Simulate one binary dynamics system returning uint8 [R, T+1, N] states."""
-    if dynamics not in _SIMULATORS:
-        raise ValueError(f"unsupported binary dynamics: {dynamics!r}")
-    if num_rollouts <= 0 or num_steps <= 0:
-        raise ValueError("num_rollouts and num_steps must be positive")
     chunk_size = (
         _default_chunk_size(topology.num_nodes, num_rollouts)
         if rollout_chunk_size is None
         else int(rollout_chunk_size)
     )
-    if chunk_size <= 0:
-        raise ValueError("rollout_chunk_size must be positive")
     return _SIMULATORS[dynamics](
         topology,
         param_rng,
-        traj_rng,
+        init_rng,
+        evol_rng,
         num_rollouts,
         num_steps,
         chunk_size,
     )
 
 
-def _seed_to_int(seed_seq: np.random.SeedSequence) -> int:
-    """Derive one deterministic non-negative 31-bit integer seed for NetworkX/NumPy."""
-    return int(seed_seq.generate_state(1, dtype=np.uint32)[0] % MAX_SEED)
+def _largest_connected_component_nodes(adjacency: np.ndarray) -> np.ndarray:
+    """Return sorted source-node indices of the deterministic LCC without NetworkX overhead."""
+    num_components, labels = sparse.csgraph.connected_components(
+        adjacency,
+        directed=False,
+    )
+    if num_components == 1:
+        return np.arange(adjacency.shape[0], dtype=np.int64)
+    counts = np.bincount(labels)
+    max_size = int(counts.max())
+    # connected_components assigns component labels in order of smallest node index.
+    best_label = int(np.flatnonzero(counts == max_size)[0])
+    return np.flatnonzero(labels == best_label).astype(np.int64)
 
 
 def generate_binary_graph(
@@ -862,16 +743,17 @@ def generate_binary_graph(
     graph_family: str,
     source_num_nodes: int,
     target_mean_degree: int,
-    topology_seed_seq: np.random.SeedSequence,
+    topology_entropy: list[int],
+    permutation_entropy: list[int],
     minimum_num_nodes: int = 2,
-) -> tuple[np.ndarray, dict[str, Any]]:
-    """Generate one LCC-filtered, randomly permuted base graph without global isomorphism checks."""
+) -> tuple[np.ndarray, GraphTopology, dict[str, Any]]:
+    """Generate one LCC-filtered, permuted base graph and precomputed GraphTopology once."""
     if minimum_num_nodes < 2 or minimum_num_nodes > source_num_nodes:
         raise ValueError("minimum_num_nodes must satisfy 2 <= minimum <= source_num_nodes")
 
-    attempt_rng = np.random.default_rng(topology_seed_seq)
+    topology_rng = np.random.default_rng(np.random.SeedSequence(topology_entropy))
     for attempt in range(1, MAX_GRAPH_GENERATION_ATTEMPTS + 1):
-        graph_seed = int(attempt_rng.integers(0, MAX_SEED))
+        graph_seed = int(topology_rng.integers(0, MAX_SEED))
         source_adjacency, ba_attachment_edges, ws_probability = (
             generate_source_adjacency(
                 graph_family,
@@ -880,38 +762,42 @@ def generate_binary_graph(
                 graph_seed,
             )
         )
-        lcc_adjacency, lcc_source_nodes = extract_largest_connected_component(
-            source_adjacency
-        )
-        if int(lcc_adjacency.shape[0]) < minimum_num_nodes:
+        lcc_source_nodes = _largest_connected_component_nodes(source_adjacency)
+        num_nodes = int(lcc_source_nodes.size)
+        if num_nodes < minimum_num_nodes:
             continue
-        permutation_seed = int(attempt_rng.integers(0, MAX_SEED))
-        adjacency, node_permutation = permute_adjacency(
-            lcc_adjacency,
-            permutation_seed,
+
+        # Slice LCC and apply random node permutation in one indexing step.
+        perm_rng = np.random.default_rng(np.random.SeedSequence(permutation_entropy))
+        node_permutation = perm_rng.permutation(num_nodes).astype(np.int64)
+        ordered_nodes = lcc_source_nodes[node_permutation]
+        adjacency = np.ascontiguousarray(
+            source_adjacency[np.ix_(ordered_nodes, ordered_nodes)],
+            dtype=np.uint8,
         )
-        statistics = final_graph_statistics(adjacency)
+        topology = GraphTopology.from_adjacency(adjacency)
         graph_info = {
             "graph_family": graph_family,
             "source_num_nodes": int(source_num_nodes),
-            "num_nodes": int(adjacency.shape[0]),
+            "num_nodes": topology.num_nodes,
             "target_mean_degree": int(target_mean_degree),
-            "actual_num_edges": int(statistics["actual_num_edges"]),
-            "actual_mean_degree": float(statistics["actual_mean_degree"]),
-            "edge_density": float(statistics["edge_density"]),
-            "degree_variance": float(statistics["degree_variance"]),
-            "maximum_degree": int(statistics["maximum_degree"]),
+            "actual_num_edges": topology.num_edges,
+            "actual_mean_degree": topology.mean_degree,
+            "edge_density": topology.edge_density,
+            "degree_variance": topology.degree_variance,
+            "maximum_degree": topology.max_degree,
             "ba_attachment_edges": int(ba_attachment_edges),
             "ws_rewiring_probability": (
                 None if np.isnan(ws_probability) else float(ws_probability)
             ),
+            "topology_seed_entropy": [int(v) for v in topology_entropy],
             "graph_seed": graph_seed,
-            "permutation_seed": permutation_seed,
+            "permutation_seed_entropy": [int(v) for v in permutation_entropy],
             "graph_generation_attempt": attempt,
             "lcc_source_nodes": lcc_source_nodes,
             "node_permutation": node_permutation,
         }
-        return adjacency, graph_info
+        return adjacency, topology, graph_info
 
     raise RuntimeError(
         f"failed to generate {graph_family} graph with LCC >= {minimum_num_nodes} "
@@ -930,29 +816,25 @@ def generate_and_save_binary_graph(
     replicate_id: int,
     pair_id: int,
     topology_entropy: list[int],
-    dynamics_param_entropies: list[list[int]],
-    dynamics_traj_entropies: list[list[int]],
+    permutation_entropy: list[int],
+    dynamics_param_entropies: dict[str, list[int]],
+    dynamics_init_entropies: dict[str, list[int]],
+    dynamics_evol_entropies: dict[str, list[int]],
     minimum_num_nodes: int = 2,
     num_rollouts: int = NUM_ROLLOUTS,
     num_steps: int = NUM_STEPS,
     inference_rollouts: int | None = None,
     evaluation_rollouts: int | None = None,
 ) -> dict[str, Any]:
-    """Generate one base graph plus all 15 binary dynamics and save to fixed paths."""
-    if len(dynamics_param_entropies) != len(BINARY_DYNAMICS):
-        raise ValueError("dynamics_param_entropies must match BINARY_DYNAMICS length")
-    if len(dynamics_traj_entropies) != len(BINARY_DYNAMICS):
-        raise ValueError("dynamics_traj_entropies must match BINARY_DYNAMICS length")
-
-    topology_seq = np.random.SeedSequence(topology_entropy)
-    adjacency, graph_info = generate_binary_graph(
+    """Generate one base graph plus all binary dynamics and save to fixed paths."""
+    adjacency, topology, graph_info = generate_binary_graph(
         graph_family=graph_family,
         source_num_nodes=source_num_nodes,
         target_mean_degree=target_mean_degree,
-        topology_seed_seq=topology_seq,
+        topology_entropy=topology_entropy,
+        permutation_entropy=permutation_entropy,
         minimum_num_nodes=minimum_num_nodes,
     )
-    topology = GraphTopology.from_adjacency(adjacency)
 
     graph_dir = Path(output_dir) / split / graph_id
     graph_dir.mkdir(parents=True, exist_ok=True)
@@ -962,24 +844,28 @@ def generate_and_save_binary_graph(
     node_permutation = graph_info.pop("node_permutation")
 
     dynamics_summaries: dict[str, Any] = {}
-    dynamics_seed_records: dict[str, dict[str, int]] = {}
+    dynamics_seed_entropies: dict[str, dict[str, Any]] = {}
     param_arrays: dict[str, np.ndarray] = {
         "lcc_source_nodes": lcc_source_nodes,
         "node_permutation": node_permutation,
     }
 
-    for dyn_index, dynamics in enumerate(BINARY_DYNAMICS):
-        param_seq = np.random.SeedSequence(dynamics_param_entropies[dyn_index])
-        traj_seq = np.random.SeedSequence(dynamics_traj_entropies[dyn_index])
-        dynamics_seed_records[dynamics] = {
-            "parameter_seed": _seed_to_int(param_seq),
-            "trajectory_seed": _seed_to_int(traj_seq),
+    for dynamics in BINARY_DYNAMICS:
+        param_entropy = [int(v) for v in dynamics_param_entropies[dynamics]]
+        init_entropy = [int(v) for v in dynamics_init_entropies[dynamics]]
+        evol_entropy = [int(v) for v in dynamics_evol_entropies[dynamics]]
+        dynamics_seed_entropies[dynamics] = {
+            "stream_id": BINARY_DYNAMICS_STREAM_IDS[dynamics],
+            "parameter_entropy": param_entropy,
+            "initial_state_entropy": init_entropy,
+            "evolution_entropy": evol_entropy,
         }
         states, summary, arrays = simulate_binary_dynamics(
             dynamics,
             topology,
-            param_rng=np.random.default_rng(param_seq),
-            traj_rng=np.random.default_rng(traj_seq),
+            param_rng=np.random.default_rng(np.random.SeedSequence(param_entropy)),
+            init_rng=np.random.default_rng(np.random.SeedSequence(init_entropy)),
+            evol_rng=np.random.default_rng(np.random.SeedSequence(evol_entropy)),
             num_rollouts=num_rollouts,
             num_steps=num_steps,
         )
@@ -999,8 +885,8 @@ def generate_and_save_binary_graph(
         "num_rollouts": int(num_rollouts),
         "num_steps": int(num_steps),
         "dynamics": list(BINARY_DYNAMICS),
-        "dynamics_seeds": dynamics_seed_records,
-        "dynamics_parameters": dynamics_summaries,
+        "dynamics_seed_entropies": dynamics_seed_entropies,
+        "dynamics_scalars": dynamics_summaries,
     }
     if inference_rollouts is not None and evaluation_rollouts is not None:
         metadata["inference_rollouts"] = int(inference_rollouts)
@@ -1015,12 +901,10 @@ def generate_and_save_binary_graph(
         "graph_dir": f"{split}/{graph_id}",
         "graph_family": graph_family,
         "source_num_nodes": int(source_num_nodes),
-        "num_nodes": int(graph_info["num_nodes"]),
+        "num_nodes": topology.num_nodes,
         "target_mean_degree": int(target_mean_degree),
-        "actual_num_edges": int(graph_info["actual_num_edges"]),
-        "actual_mean_degree": float(graph_info["actual_mean_degree"]),
-        "edge_density": float(graph_info["edge_density"]),
-        "maximum_degree": int(graph_info["maximum_degree"]),
+        "actual_num_edges": topology.num_edges,
+        "actual_mean_degree": topology.mean_degree,
         "replicate_id": int(replicate_id),
         "pair_id": int(pair_id),
         "num_rollouts": int(num_rollouts),
