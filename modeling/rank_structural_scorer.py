@@ -409,6 +409,216 @@ class FixedRankStructuralScorer:
 
         return (2 * w_total + t_total) / (2.0 * float(total_pairs))
 
+    def _single_node_batch_scores_from_k(
+        self,
+        node: int,
+        k_cols: np.ndarray,
+        chunk_size: int = 256,
+    ) -> np.ndarray:
+        """Vectorized exact scores S_node for a batch of [M, P] active-neighbor count columns."""
+        num_queries = int(k_cols.shape[1])
+        if num_queries == 0:
+            return np.empty(0, dtype=np.float64)
+        total_pairs = int(self.node_pair_counts[node])
+        if total_pairs == 0:
+            return np.full(num_queries, np.nan, dtype=np.float64)
+        if chunk_size < 1:
+            raise ValueError("chunk_size must be a positive integer")
+
+        out = np.empty(num_queries, dtype=np.float64)
+        groups = self._node_groups[node]
+        denom = 2.0 * float(total_pairs)
+
+        for start in range(0, num_queries, chunk_size):
+            end = min(start + chunk_size, num_queries)
+            batch_len = end - start
+            sub_k = k_cols[:, start:end]
+            col_ids = np.arange(batch_len, dtype=np.int64)
+            w_total = np.zeros(batch_len, dtype=np.int64)
+            t_total = np.zeros(batch_len, dtype=np.int64)
+
+            for rec in groups:
+                k_up = sub_k[rec.up_t, :]
+                k_down = sub_k[rec.down_t, :]
+                if int(k_up.min()) < 0 or int(k_down.min()) < 0:
+                    raise ValueError("active neighbor counts must be non-negative")
+                num_bins = max(int(k_up.max()), int(k_down.max())) + 1
+
+                flat_up = (col_ids[None, :] * num_bins + k_up).ravel()
+                flat_down = (col_ids[None, :] * num_bins + k_down).ravel()
+                h_up = np.bincount(flat_up, minlength=batch_len * num_bins).reshape(batch_len, num_bins)
+                h_down = np.bincount(flat_down, minlength=batch_len * num_bins).reshape(batch_len, num_bins)
+
+                c_down = np.zeros_like(h_down)
+                if num_bins > 1:
+                    c_down[:, 1:] = np.cumsum(h_down[:, :-1], axis=1)
+
+                w_state = (h_up * c_down).sum(axis=1, dtype=np.int64)
+                t_state = (h_up * h_down).sum(axis=1, dtype=np.int64)
+
+                if rec.num_subgroups > 0:
+                    sg = rec.num_subgroups
+                    sk_up = sub_k[rec.sub_up_t, :]
+                    sk_down = sub_k[rec.sub_down_t, :]
+                    sflat_up = (
+                        (col_ids[None, :] * sg + rec.sub_up_id[:, None]) * num_bins + sk_up
+                    ).ravel()
+                    sflat_down = (
+                        (col_ids[None, :] * sg + rec.sub_down_id[:, None]) * num_bins + sk_down
+                    ).ravel()
+                    sh_up = np.bincount(
+                        sflat_up,
+                        minlength=batch_len * sg * num_bins,
+                    ).reshape(batch_len, sg, num_bins)
+                    sh_down = np.bincount(
+                        sflat_down,
+                        minlength=batch_len * sg * num_bins,
+                    ).reshape(batch_len, sg, num_bins)
+
+                    sc_down = np.zeros_like(sh_down)
+                    if num_bins > 1:
+                        sc_down[:, :, 1:] = np.cumsum(sh_down[:, :, :-1], axis=2)
+
+                    w_state = w_state - (sh_up * sc_down).sum(axis=(1, 2), dtype=np.int64)
+                    t_state = t_state - (sh_up * sh_down).sum(axis=(1, 2), dtype=np.int64)
+
+                w_total += w_state
+                t_total += t_state
+
+            out[start:end] = (2 * w_total + t_total) / denom
+
+        return out
+
+    def single_node_perturbed_scores(
+        self,
+        state: RankGraphState,
+        node: int,
+        neighbor_nodes: np.ndarray,
+        deltas: np.ndarray,
+        chunk_size: int = 256,
+    ) -> np.ndarray:
+        """Compute exact perturbed scores for one fixed node across P candidate neighbor edits."""
+        node = int(node)
+        neighbors = np.asarray(neighbor_nodes, dtype=np.int64)
+        delta_arr = np.asarray(deltas, dtype=np.int64)
+        if neighbors.ndim != 1 or delta_arr.ndim != 1 or neighbors.shape != delta_arr.shape:
+            raise ValueError("neighbor_nodes and deltas must be 1-D arrays of identical length")
+        num_queries = int(neighbors.size)
+        if num_queries == 0:
+            return np.empty(0, dtype=np.float64)
+        if not self.valid_node_mask[node]:
+            return np.full(num_queries, np.nan, dtype=np.float64)
+        if chunk_size < 1:
+            raise ValueError("chunk_size must be a positive integer")
+
+        base_col = state.k_counts[:, [node]]
+        out = np.empty(num_queries, dtype=np.float64)
+        for start in range(0, num_queries, chunk_size):
+            end = min(start + chunk_size, num_queries)
+            sub_neighbors = neighbors[start:end]
+            sub_deltas = delta_arr[start:end]
+            sub_k = base_col + self._x_int[:, sub_neighbors] * sub_deltas[None, :]
+            out[start:end] = self._single_node_batch_scores_from_k(
+                node,
+                sub_k,
+                chunk_size=end - start,
+            )
+        return out
+
+    def all_nodes_perturbed_by_source(
+        self,
+        state: RankGraphState,
+        source_node: int,
+        deltas_per_node: np.ndarray,
+    ) -> np.ndarray:
+        """Compute exact perturbed scores for all N nodes when each node w is edited against source_node."""
+        source_node = int(source_node)
+        delta_row = np.asarray(deltas_per_node, dtype=np.int64)
+        if delta_row.shape != (self.num_nodes,):
+            raise ValueError(f"deltas_per_node must have shape ({self.num_nodes},)")
+        k_perturbed = state.k_counts + self._x_int[:, [source_node]] * delta_row[None, :]
+        if int(k_perturbed.min()) < 0:
+            raise ValueError("perturbed active neighbor counts must be non-negative")
+        return self._node_scores_from_k(k_perturbed)
+
+    def batch_edge_gains(
+        self,
+        adjacency: torch.Tensor | np.ndarray | RankGraphState,
+        edge_u: np.ndarray,
+        edge_v: np.ndarray,
+        deltas: np.ndarray | None = None,
+        chunk_size: int = 256,
+    ) -> np.ndarray | None:
+        """Compute exact single-edge gains S(A') - S(A) for a batch of undirected pairs (u, v)."""
+        state = adjacency if isinstance(adjacency, RankGraphState) else self.prepare_state(adjacency)
+        u_arr = np.asarray(edge_u, dtype=np.int64)
+        v_arr = np.asarray(edge_v, dtype=np.int64)
+        if u_arr.ndim != 1 or v_arr.ndim != 1 or u_arr.shape != v_arr.shape:
+            raise ValueError("edge_u and edge_v must be 1-D arrays of identical length")
+        if np.any((u_arr < 0) | (u_arr >= self.num_nodes) | (v_arr < 0) | (v_arr >= self.num_nodes) | (u_arr == v_arr)):
+            raise ValueError("invalid undirected edge endpoints in batch_edge_gains")
+
+        current_vals = state.adjacency[u_arr, v_arr].astype(np.int64)
+        if deltas is None:
+            d_arr = np.where(current_vals == 1, -1, 1).astype(np.int64)
+        else:
+            d_arr = np.asarray(deltas, dtype=np.int64)
+            if d_arr.shape != u_arr.shape or np.any((d_arr != -1) & (d_arr != 1)):
+                raise ValueError("deltas must be a 1-D array of -1 (REMOVE) or +1 (ADD)")
+            if np.any((d_arr == 1) & (current_vals != 0)) or np.any((d_arr == -1) & (current_vals != 1)):
+                raise ValueError("deltas conflict with current edge presence in state.adjacency")
+
+        if not self.has_sufficient_evidence:
+            return None
+        num_edges = int(u_arr.size)
+        if num_edges == 0:
+            return np.empty(0, dtype=np.float64)
+
+        delta_u = np.zeros(num_edges, dtype=np.float64)
+        delta_v = np.zeros(num_edges, dtype=np.float64)
+
+        # Group the 2*E endpoint perturbations by valid target node for vectorized evaluation.
+        targets = np.concatenate([u_arr, v_arr])
+        neighbors = np.concatenate([v_arr, u_arr])
+        pert_deltas = np.concatenate([d_arr, d_arr])
+        edge_slots = np.concatenate([
+            np.arange(num_edges, dtype=np.int64),
+            np.arange(num_edges, dtype=np.int64) + num_edges,
+        ])
+
+        valid_targets_mask = self.valid_node_mask[targets]
+        if np.any(valid_targets_mask):
+            vt = targets[valid_targets_mask]
+            vn = neighbors[valid_targets_mask]
+            vd = pert_deltas[valid_targets_mask]
+            vs = edge_slots[valid_targets_mask]
+
+            order = np.argsort(vt, kind="mergesort")
+            vt = vt[order]
+            vn = vn[order]
+            vd = vd[order]
+            vs = vs[order]
+
+            unique_nodes, split_starts = np.unique(vt, return_index=True)
+            split_ends = np.append(split_starts[1:], vt.size)
+            combined_deltas = np.zeros(2 * num_edges, dtype=np.float64)
+
+            for node_id, s_idx, e_idx in zip(unique_nodes, split_starts, split_ends):
+                node_int = int(node_id)
+                new_scores = self.single_node_perturbed_scores(
+                    state,
+                    node_int,
+                    vn[s_idx:e_idx],
+                    vd[s_idx:e_idx],
+                    chunk_size=chunk_size,
+                )
+                combined_deltas[vs[s_idx:e_idx]] = new_scores - float(state.node_scores[node_int])
+
+            delta_u = combined_deltas[:num_edges]
+            delta_v = combined_deltas[num_edges:]
+
+        return (delta_u + delta_v) / float(self.num_valid_nodes)
+
     def node_scores(self, adjacency: torch.Tensor | np.ndarray) -> np.ndarray:
         """Return per-node rank scores S_i(A) of shape [N] (NaN for nodes without valid pairs)."""
         adj = self._validated_adjacency(adjacency)
