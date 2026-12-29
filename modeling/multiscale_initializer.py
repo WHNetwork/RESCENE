@@ -173,10 +173,12 @@ class FrozenMultiscaleKernelInitializer(nn.Module):
         lagged_scores: torch.Tensor,
         scale: int,
         window_batch_size: int,
+        amp_dtype: torch.dtype | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, list[tuple[int, ...]]]:
         num_nodes = int(x.shape[1])
         windows, coverage, _ = build_full_coverage_windows(lagged_scores, scale)
         logit_sum = x.new_zeros(num_nodes * num_nodes)
+        use_amp = amp_dtype is not None and x.device.type == "cuda"
         for start in range(0, len(windows), window_batch_size):
             window_batch = windows[start : start + window_batch_size]
             window_indices = torch.tensor(
@@ -184,11 +186,13 @@ class FrozenMultiscaleKernelInitializer(nn.Module):
                 dtype=torch.long,
                 device=x.device,
             )
-            local_x = torch.stack(
-                [x[:, indices, :, :] for indices in window_indices],
-                dim=0,
-            )
-            local_logits = self.kernel(local_x)
+            local_x = x[:, window_indices, :, :].permute(1, 0, 2, 3, 4).contiguous()
+            if use_amp:
+                with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
+                    local_logits = self.kernel(local_x)
+                local_logits = local_logits.float()
+            else:
+                local_logits = self.kernel(local_x)
             global_indices = (
                 window_indices[:, :, None] * num_nodes
                 + window_indices[:, None, :]
@@ -214,6 +218,7 @@ class FrozenMultiscaleKernelInitializer(nn.Module):
         self,
         x: torch.Tensor,
         window_batch_sizes: dict[int, int] = WINDOW_BATCH_SIZES,
+        amp_dtype: torch.dtype | None = None,
     ) -> dict[str, Any]:
         if x.ndim != 4 or x.shape[-1] != 1:
             raise ValueError("x must have shape [R, N, T, 1]")
@@ -242,6 +247,7 @@ class FrozenMultiscaleKernelInitializer(nn.Module):
                         routing_scores,
                         scale,
                         window_batch_sizes[scale],
+                        amp_dtype=amp_dtype,
                     )
                 )
             initial_logits = torch.stack(

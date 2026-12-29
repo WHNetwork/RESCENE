@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from collections.abc import Callable
+import contextlib
 import csv
 import json
 import sys
@@ -57,6 +58,31 @@ def upper_triangle(values: torch.Tensor) -> torch.Tensor:
     num_nodes = int(values.shape[-1])
     upper = torch.triu_indices(num_nodes, num_nodes, offset=1, device=values.device)
     return values[:, upper[0], upper[1]]
+
+
+def resolve_amp_dtype(
+    precision: str,
+    device: torch.device,
+) -> tuple[torch.dtype | None, str]:
+    """Resolve autocast dtype; BF16 is active on supported CUDA devices, else FP32."""
+    if precision == "fp32" or device.type != "cuda":
+        return None, "fp32"
+    if precision == "bf16":
+        if not torch.cuda.is_bf16_supported():
+            raise RuntimeError(
+                "CUDA bfloat16 is not supported on this GPU; pass --precision fp32"
+            )
+        return torch.bfloat16, "bf16"
+    raise ValueError(f"unsupported precision: {precision!r}")
+
+
+def autocast_context(
+    device: torch.device,
+    amp_dtype: torch.dtype | None,
+) -> contextlib.AbstractContextManager[Any]:
+    if amp_dtype is None:
+        return contextlib.nullcontext()
+    return torch.amp.autocast(device_type=device.type, dtype=amp_dtype)
 
 
 def compute_ranking_metrics(
@@ -151,6 +177,7 @@ def build_eval_loader(
     eval_steps: int,
     sampling_seed: int,
     pin_memory: bool,
+    persistent_workers: bool = False,
 ) -> tuple[BinaryStructuralDataset, DataLoader]:
     """Construct the deterministic fixed-(R, T) dataset and loader shared by val/test/eval."""
     dataset = BinaryStructuralDataset(
@@ -171,12 +198,18 @@ def build_eval_loader(
         sampling_seed=sampling_seed,
         fixed_sample_seeds=True,
     )
+    worker_kwargs: dict[str, Any] = (
+        {"prefetch_factor": 4, "persistent_workers": persistent_workers}
+        if num_workers > 0
+        else {}
+    )
     loader = DataLoader(
         dataset,
         batch_sampler=sampler,
         num_workers=num_workers,
         collate_fn=collate_binary_structural_batch,
         pin_memory=pin_memory,
+        **worker_kwargs,
     )
     return dataset, loader
 
@@ -229,6 +262,7 @@ def evaluate_binary_structural_model(
     loss_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     description: str = "Evaluation",
     collect_figures_dir: Path | None = None,
+    amp_dtype: torch.dtype | None = None,
 ) -> dict[str, Any]:
     """Evaluate a small structural model, optionally selecting the global threshold."""
     model.eval()
@@ -268,7 +302,9 @@ def evaluate_binary_structural_model(
         for batch in progress:
             x = batch["x"].to(device, non_blocking=non_blocking)
             adjacency = batch["adjacency"].to(device, non_blocking=non_blocking)
-            logits = model(x)
+            with autocast_context(device, amp_dtype):
+                logits = model(x)
+            logits = logits.float()
             batch_size = int(x.shape[0])
             if loss_fn is not None:
                 loss_sum += float(loss_fn(logits, adjacency).item()) * batch_size
@@ -498,6 +534,12 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument(
+        "--precision",
+        choices=("bf16", "fp32"),
+        default="bf16",
+        help="Forward precision on CUDA (default: bf16; automatically fp32 on CPU).",
+    )
+    parser.add_argument(
         "--swanlab-mode",
         choices=("disabled", "online", "offline", "local"),
         default="disabled",
@@ -519,6 +561,7 @@ def main() -> None:
     device = torch.device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError(f"CUDA device {args.device!r} was requested, but CUDA is unavailable")
+    amp_dtype, precision_name = resolve_amp_dtype(args.precision, device)
 
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     validation_threshold = float(checkpoint["validation_selected_threshold"])
@@ -551,6 +594,7 @@ def main() -> None:
         selected_threshold=validation_threshold,
         description=f"Evaluate {args.split}",
         collect_figures_dir=output_dir if args.swanlab_mode != "disabled" else None,
+        amp_dtype=amp_dtype,
     )
     eval_seconds = time.perf_counter() - started
 
@@ -571,6 +615,7 @@ def main() -> None:
         eval_seconds=eval_seconds,
         eval_sampling_sources=sources,
         extra_config={
+            "precision": precision_name,
             "swanlab_mode": args.swanlab_mode,
             "swanlab_project": args.swanlab_project,
             "swanlab_experiment_name": args.swanlab_experiment_name,

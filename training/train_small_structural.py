@@ -36,8 +36,10 @@ from data_loading.binary import (  # noqa: E402
 from evaluation.evaluate_small_structural import (  # noqa: E402
     SCALAR_METRIC_KEYS,
     THRESHOLD_CANDIDATES,
+    autocast_context,
     build_eval_loader,
     evaluate_binary_structural_model,
+    resolve_amp_dtype,
     save_evaluation_outputs,
     upper_triangle,
     write_json,
@@ -53,7 +55,9 @@ DATA_ROOT = PROJECT_ROOT / "data_generation" / "data" / "small_binary"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "runs" / "stage1_binary"
 
 EPOCHS = 50
-BATCH_SIZE = 4
+BATCH_SIZE = 2
+GRAD_ACCUM_STEPS = 2
+PRECISION = "bf16"
 NUM_WORKERS = 0
 LEARNING_RATE = 1.0e-3
 WEIGHT_DECAY = 1.0e-4
@@ -150,11 +154,16 @@ def train_one_epoch(
     loader: DataLoader,
     optimizer: torch.optim.Optimizer,
     device: torch.device,
+    *,
+    grad_accum_steps: int = 1,
+    amp_dtype: torch.dtype | None = None,
 ) -> float:
     model.train()
     loss_sum = 0.0
     sample_count = 0
+    total_batches = len(loader)
     non_blocking = device.type == "cuda"
+    optimizer.zero_grad(set_to_none=True)
     progress = tqdm(
         loader,
         desc="Training",
@@ -163,15 +172,22 @@ def train_one_epoch(
         ascii=True,
         leave=True,
     )
-    for batch in progress:
+    window_steps = min(grad_accum_steps, total_batches)
+    for step, batch in enumerate(progress):
+        if step % grad_accum_steps == 0:
+            window_steps = min(grad_accum_steps, total_batches - step)
         x = batch["x"].to(device, non_blocking=non_blocking)
         adjacency = batch["adjacency"].to(device, non_blocking=non_blocking)
-        optimizer.zero_grad()
-        loss = graph_balanced_bce(model(x), adjacency)
-        loss.backward()
-        optimizer.step()
+        with autocast_context(device, amp_dtype):
+            logits = model(x)
+        loss = graph_balanced_bce(logits.float(), adjacency)
+        (loss / window_steps).backward()
 
-        loss_value = float(loss.item())
+        if (step + 1) % grad_accum_steps == 0 or (step + 1) == total_batches:
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+
+        loss_value = float(loss.detach().item())
         batch_size = int(x.shape[0])
         loss_sum += loss_value * batch_size
         sample_count += batch_size
@@ -230,6 +246,13 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--epochs", type=int, default=EPOCHS)
     parser.add_argument("--batch-size", type=int, default=BATCH_SIZE)
+    parser.add_argument("--grad-accum-steps", type=int, default=GRAD_ACCUM_STEPS)
+    parser.add_argument(
+        "--precision",
+        choices=("bf16", "fp32"),
+        default=PRECISION,
+        help="Forward precision on CUDA (default: bf16; automatically fp32 on CPU).",
+    )
     parser.add_argument("--learning-rate", type=float, default=LEARNING_RATE)
     parser.add_argument("--weight-decay", type=float, default=WEIGHT_DECAY)
     parser.add_argument("--seed", type=int, default=SEED)
@@ -241,6 +264,12 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--eval-rollouts", type=int, default=EVAL_ROLLOUTS)
     parser.add_argument("--eval-steps", type=int, default=EVAL_STEPS)
     parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help="Path to a checkpoint (e.g. last.pt) to resume training from.",
+    )
     parser.add_argument("--skip-test", action="store_true")
     parser.add_argument(
         "--swanlab-mode",
@@ -254,8 +283,15 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = _parse_args()
-    if args.epochs <= 0 or args.batch_size <= 0 or args.learning_rate <= 0:
-        raise ValueError("epochs, batch_size, and learning_rate must be positive")
+    if (
+        args.epochs <= 0
+        or args.batch_size <= 0
+        or args.grad_accum_steps <= 0
+        or args.learning_rate <= 0
+    ):
+        raise ValueError(
+            "epochs, batch_size, grad_accum_steps, and learning_rate must be positive"
+        )
     if args.weight_decay < 0 or args.seed < 0 or args.num_workers < 0:
         raise ValueError("weight_decay, seed, and num_workers must be non-negative")
 
@@ -265,6 +301,7 @@ def main() -> None:
         raise RuntimeError(
             f"CUDA device {args.device!r} was requested, but CUDA is unavailable"
         )
+    amp_dtype, precision_name = resolve_amp_dtype(args.precision, device)
     pin_memory = device.type == "cuda"
 
     data_root = args.data_root.resolve()
@@ -290,12 +327,18 @@ def main() -> None:
         sampling_seed=args.seed + 10_000,
         fixed_sample_seeds=False,
     )
+    train_worker_kwargs: dict[str, Any] = (
+        {"prefetch_factor": 4, "persistent_workers": True}
+        if args.num_workers > 0
+        else {}
+    )
     train_loader = DataLoader(
         train_dataset,
         batch_sampler=train_sampler,
         num_workers=args.num_workers,
         collate_fn=collate_binary_structural_batch,
         pin_memory=pin_memory,
+        **train_worker_kwargs,
     )
     validation_dataset, validation_loader = build_eval_loader(
         "validation",
@@ -306,6 +349,7 @@ def main() -> None:
         eval_steps=args.eval_steps,
         sampling_seed=args.seed,
         pin_memory=pin_memory,
+        persistent_workers=args.num_workers > 0,
     )
 
     model = RESCENESmallStructuralModel(**MODEL_CONFIG).to(device)
@@ -314,6 +358,28 @@ def main() -> None:
         lr=args.learning_rate,
         weight_decay=args.weight_decay,
     )
+
+    start_epoch = 1
+    best_average_precision = -float("inf")
+    best_epoch = 0
+    best_threshold = 0.0
+    resume_path: Path | None = None
+    if args.resume is not None:
+        resume_path = args.resume.resolve()
+        resume_ckpt = torch.load(resume_path, map_location="cpu", weights_only=False)
+        model.load_state_dict(resume_ckpt["model_state_dict"], strict=True)
+        optimizer.load_state_dict(resume_ckpt["optimizer_state_dict"])
+        start_epoch = int(resume_ckpt["epoch"]) + 1
+
+        best_candidate = output_dir / "best.pt"
+        best_source = (
+            torch.load(best_candidate, map_location="cpu", weights_only=False)
+            if best_candidate.is_file()
+            else resume_ckpt
+        )
+        best_average_precision = float(best_source["validation_average_precision"])
+        best_epoch = int(best_source["epoch"])
+        best_threshold = float(best_source["validation_selected_threshold"])
 
     experiment_name = args.experiment_name or output_dir.name
     configuration: dict[str, Any] = {
@@ -346,6 +412,9 @@ def main() -> None:
         "parameter_count": sum(parameter.numel() for parameter in model.parameters()),
         "epochs": args.epochs,
         "batch_size": args.batch_size,
+        "grad_accum_steps": args.grad_accum_steps,
+        "effective_batch_size": args.batch_size * args.grad_accum_steps,
+        "precision": precision_name,
         "num_workers": args.num_workers,
         "learning_rate": args.learning_rate,
         "weight_decay": args.weight_decay,
@@ -355,6 +424,8 @@ def main() -> None:
         "selection_metric": "validation_average_precision",
         "threshold_candidates": list(THRESHOLD_CANDIDATES),
         "device": str(device),
+        "resumed_from": str(resume_path) if resume_path is not None else None,
+        "start_epoch": start_epoch,
         "swanlab": {
             "mode": args.swanlab_mode,
             "project": args.swanlab_project,
@@ -379,24 +450,35 @@ def main() -> None:
 
     write_json(output_dir / "config.json", configuration)
     history_path = output_dir / "history.csv"
-    _init_history_csv(history_path)
+    if resume_path is None or not history_path.is_file() or history_path.stat().st_size == 0:
+        _init_history_csv(history_path)
 
     print(
         f"Stage 1 binary training | output={output_dir} | "
         f"train={len(train_dataset)} samples ({len(train_dataset.graph_records)} graphs) | "
         f"val={len(validation_dataset)} samples | "
+        f"batch={args.batch_size}x{args.grad_accum_steps} | precision={precision_name} | "
+        f"workers={args.num_workers} | "
         f"R in [{args.train_r_min}, {args.train_r_max}], T in [{args.train_t_min}, {args.train_t_max}]"
     )
-
-    best_average_precision = -float("inf")
-    best_epoch = 0
-    best_threshold = 0.0
+    if resume_path is not None:
+        print(
+            f"Resuming from {resume_path} | start_epoch={start_epoch} | "
+            f"best_epoch={best_epoch} | best_val_AP={best_average_precision:.6f}"
+        )
 
     try:
-        for epoch in range(1, args.epochs + 1):
+        for epoch in range(start_epoch, args.epochs + 1):
             train_sampler.set_epoch(epoch)
             started = time.perf_counter()
-            train_loss = train_one_epoch(model, train_loader, optimizer, device)
+            train_loss = train_one_epoch(
+                model,
+                train_loader,
+                optimizer,
+                device,
+                grad_accum_steps=args.grad_accum_steps,
+                amp_dtype=amp_dtype,
+            )
             train_seconds = time.perf_counter() - started
 
             started = time.perf_counter()
@@ -408,6 +490,7 @@ def main() -> None:
                 threshold_candidates=THRESHOLD_CANDIDATES,
                 loss_fn=graph_balanced_bce,
                 description="Validation",
+                amp_dtype=amp_dtype,
             )
             validation_seconds = time.perf_counter() - started
 
@@ -519,6 +602,7 @@ def main() -> None:
                 selected_threshold=best_val_threshold,
                 loss_fn=graph_balanced_bce,
                 description="Test",
+                amp_dtype=amp_dtype,
             )
             test_seconds = time.perf_counter() - started
 
@@ -537,6 +621,7 @@ def main() -> None:
                 sampling_seed=args.seed,
                 selected_threshold=best_val_threshold,
                 eval_seconds=test_seconds,
+                extra_config={"precision": precision_name},
             )
             if swanlab_module is not None:
                 swanlab_module.log(
