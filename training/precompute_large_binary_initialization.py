@@ -37,6 +37,7 @@ from evaluation.evaluate_small_structural import (  # noqa: E402
 from modeling.multiscale_initializer import (  # noqa: E402
     DEFAULT_SCALES,
     FrozenMultiscaleKernelInitializer,
+    WINDOW_BATCH_SIZES,
 )
 
 
@@ -62,7 +63,9 @@ CACHE_TENSOR_FIELDS: tuple[str, ...] = (
     "initial_logits",
 )
 
-DEFAULT_WINDOW_BATCH_SIZES: dict[int, int] = {10: 128, 15: 96, 20: 64}
+# CUDA SDPA kernels map the batch dimension onto gridDim.y/z (max 65,535).
+CUDA_SDPA_MAX_BATCH = 65_535
+DEFAULT_WINDOW_BATCH_SIZES: dict[int, int] = dict(WINDOW_BATCH_SIZES)
 
 
 def _cache_path(cache_root: Path, metadata: dict[str, Any]) -> Path:
@@ -264,6 +267,14 @@ def main() -> None:
         eval_steps=args.inference_steps,
         seed=args.seed,
     )
+    if device.type == "cuda":
+        for scale in DEFAULT_SCALES:
+            max_safe = max(
+                1,
+                CUDA_SDPA_MAX_BATCH // (inference_rollouts * max(scale, inference_steps + 1)),
+            )
+            if window_batch_sizes[scale] > max_safe:
+                window_batch_sizes[scale] = max_safe
     validation_threshold = float(checkpoint["validation_selected_threshold"])
     threshold_arr = np.asarray([validation_threshold], dtype=np.float64)
     checkpoint_epoch = int(checkpoint.get("epoch", -1))
